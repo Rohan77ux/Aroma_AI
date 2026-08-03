@@ -1,6 +1,9 @@
 from dotenv import load_dotenv
 load_dotenv()
 
+import asyncio
+import logging
+
 import re
 import json
 import operator
@@ -29,18 +32,8 @@ URL_PATTERN = re.compile(r"https?://[^\s)\]>\"']+")
 # Matches bare domains with no scheme, e.g. "leetcode.com/u/foo",
 # "github.com/foo", "linkedin.com/in/foo" — common in resumes/PDFs where
 # links are printed as plain text rather than clickable hyperlinks.
-#
-# Restricted to a whitelist of real TLDs (not "any letters") so resume
-# text like "React.js", "Node.js", "B.Tech", "CodeHelp.in" stops being
-# misread as a domain — those have real-looking endings but aren't URLs.
-COMMON_TLDS = (
-    "com|org|net|io|co|in|dev|app|me|ai|edu|gov|info|biz|xyz|"
-    "us|uk|ca|de|fr|jp|cn|au|nz|br|ru|es|it|nl|se|no|fi|pl|ch"
-)
-
 BARE_DOMAIN_PATTERN = re.compile(
-    r"\b(?:[a-zA-Z0-9-]+\.)+(?:" + COMMON_TLDS + r")\b(?:/[^\s)\]>\"']*)?",
-    re.IGNORECASE,
+    r"\b(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?:/[^\s)\]>\"']*)?",
 )
 
 
@@ -69,6 +62,15 @@ def extract_urls(text: str) -> list[str]:
         if _inside_full_url(*m.span()):
             continue
         candidate = m.group(0).rstrip(".,;:!?")
+        # Avoid false positives like "e.g." or "v3.2" or decimal numbers
+        domain_part = candidate.split("/")[0]
+        if "." not in domain_part:
+            continue
+        tld = domain_part.rsplit(".", 1)[-1]
+        if not tld.isalpha() or len(tld) < 2:
+            continue
+        if re.match(r"^\d+\.\d", domain_part):  # looks like a version/number
+            continue
         found.append("https://" + candidate)
 
     # Dedupe, preserve order
@@ -162,6 +164,7 @@ class ChatState(TypedDict):
     user_msg:   str
     session_id: str
     file_id:    str | None
+    user_id:    str  # MCP: needed to load per-user MCP tools
 
     # ── Routing flags (written only by router_node) ──
     has_urls:     bool
@@ -236,6 +239,8 @@ def route_after_rag(state: ChatState) -> str:
     """
     urls_in_msg = extract_urls(state["user_msg"])
     urls_in_doc = extract_urls(state.get("rag_context", ""))
+
+    
 
     if state["has_urls"] or urls_in_msg or urls_in_doc:
         return "url_scrape_node"
@@ -314,6 +319,8 @@ def url_scrape_node(state: ChatState) -> dict:
     urls_msg = extract_urls(state["user_msg"])
     urls_doc = extract_urls(state.get("rag_context", ""))
 
+    print(f"[DEBUG url_scrape_node] urls_msg={urls_msg} urls_doc={urls_doc}")
+
     # Dedupe while preserving order, message URLs first
     seen = set()
     urls = []
@@ -324,6 +331,7 @@ def url_scrape_node(state: ChatState) -> dict:
 
     # Safety cap so a doc full of links doesn't trigger a scrape storm
     urls = urls[:5]
+    print(f"[DEBUG url_scrape_node] final urls to process={urls}")
 
     parts = []
     agent = create_react_agent(llm, tools=[scrape_url])
@@ -378,10 +386,44 @@ Always end with a direct answer to the original question.
 
 
 # ===========================
+#  MCP TOOL LOADING HELPER
+# ===========================
+_mcp_logger = logging.getLogger("agent.mcp")
+
+def _load_mcp_tools(user_id: str) -> list:
+    """Load MCP tools for a user. Returns [] on failure or if MCP is not configured."""
+    try:
+        from mcp_client.manager import mcp_manager
+        # Get or create an event loop for the async MCP call
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        if loop and loop.is_running():
+            # We're inside an existing event loop (e.g. FastAPI) — run in a new thread
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor() as pool:
+                tools = pool.submit(
+                    lambda: asyncio.run(mcp_manager.load_tools(user_id))
+                ).result(timeout=30)
+        else:
+            tools = asyncio.run(mcp_manager.load_tools(user_id))
+
+        if tools:
+            _mcp_logger.info("Loaded %d MCP tools for user %s", len(tools), user_id)
+        return tools
+    except Exception as e:
+        _mcp_logger.warning("MCP tool loading failed (non-fatal): %s", e)
+        return []
+
+
+# ===========================
 #  NODE 3 — ANSWER
 # ===========================
 def answer_node(state: ChatState) -> dict:
     """Merge all context, call LLM, persist to Redis. Return ONLY reply."""
+    print(f"[DEBUG answer_node] rag_context_len={len(state.get('rag_context') or '')} search_context={state.get('search_context')!r}")
     history = get_chat_history(state["session_id"])
 
     messages: list[BaseMessage] = [SystemMessage(content=SYSTEM_PROMPT)]
@@ -406,7 +448,18 @@ def answer_node(state: ChatState) -> dict:
     )
 
     messages.append(HumanMessage(content=final_user_msg))
-    reply = llm.invoke(messages).content
+
+    # MCP integration: if MCP tools available, use a ReAct agent so the
+    # LLM can call them during answer generation. Otherwise, direct LLM call.
+    mcp_tools = _load_mcp_tools(state.get("user_id", "demo_user"))
+
+    if mcp_tools:
+        all_tools = [web_search, scrape_url] + mcp_tools
+        agent = create_react_agent(llm, tools=all_tools)
+        result = agent.invoke({"messages": messages})
+        reply = result["messages"][-1].content
+    else:
+        reply = llm.invoke(messages).content
 
     # Persist last 10 turns to Redis
     history.append({"role": "user", "content": state["user_msg"]})
@@ -465,7 +518,169 @@ _graph = build_graph()
 
 
 # ===========================
-#  PUBLIC API
+# ===========================
+#  SHARED: build final messages for the LLM call
+# ===========================
+def _build_messages(state: ChatState) -> tuple[list[BaseMessage], list[dict]]:
+    """Same logic as answer_node, extracted so both chat() and chat_stream() use it."""
+    history = get_chat_history(state["session_id"])
+
+    messages: list[BaseMessage] = [SystemMessage(content=SYSTEM_PROMPT)]
+    for msg in history:
+        cls = HumanMessage if msg["role"] == "user" else AIMessage
+        messages.append(cls(content=msg["content"]))
+
+    context_blocks = []
+    if state.get("rag_context"):
+        context_blocks.append(f"## Document Context:\n{state['rag_context']}")
+    if state.get("search_context"):
+        label = "## Scraped URL Content:" if (state["has_urls"] or state.get("rag_context")) else "## Web Search Results:"
+        context_blocks.append(f"{label}\n{state['search_context']}")
+
+    final_user_msg = (
+        "\n\n".join(context_blocks)
+        + f"\n\n## User Question:\n{state['user_msg']}"
+        + "\n\nAnswer using the context above where relevant."
+        if context_blocks
+        else state["user_msg"]
+    )
+
+    messages.append(HumanMessage(content=final_user_msg))
+    return messages, history
+
+
+# ===========================
+#  CONTEXT-ONLY GRAPH (router → rag → scrape/search, NO answer_node)
+#  Used by chat_stream() so we can gather context first, then stream
+#  the final LLM call separately instead of invoking the whole graph.
+# ===========================
+def build_context_graph():
+    g = StateGraph(ChatState)
+
+    g.add_node("router_node",     router_node)
+    g.add_node("rag_node",        rag_node)
+    g.add_node("url_scrape_node", url_scrape_node)
+    g.add_node("web_search_node", web_search_node)
+
+    g.set_entry_point("router_node")
+
+    g.add_conditional_edges(
+        "router_node",
+        route_after_router,
+        {
+            "rag_node":        "rag_node",
+            "url_scrape_node": "url_scrape_node",
+            "web_search_node": "web_search_node",
+            "answer_node":     END,   # ← stop here instead of answering
+        },
+    )
+
+    g.add_conditional_edges(
+        "rag_node",
+        route_after_rag,
+        {
+            "url_scrape_node": "url_scrape_node",
+            "web_search_node": "web_search_node",
+            "answer_node":     END,
+        },
+    )
+
+    g.add_edge("url_scrape_node", END)
+    g.add_edge("web_search_node", END)
+
+    return g.compile()
+
+
+_context_graph = build_context_graph()
+
+
+# ===========================
+#  PUBLIC STREAMING API
+# ===========================
+def chat_stream(user_msg: str, session_id: str, file_id: str = None):
+    """
+    Generator yielding response text chunks as they're generated.
+    Runs the same router/rag/scrape/search logic as chat(), then
+    streams the final LLM call token-by-token instead of blocking.
+    """
+    try:
+        state = _context_graph.invoke({
+            "user_msg":       user_msg,
+            "session_id":     session_id,
+            "file_id":        file_id,
+            "user_id":        "demo_user",
+            "has_urls":       False,
+            "needs_search":   False,
+            "has_docs":       False,
+            "rag_context":    "",
+            "search_context": "",
+            "reply":          "",
+        })
+
+        messages, history = _build_messages(state)
+
+        # MCP integration: if MCP tools available, use ReAct agent
+        # (non-streaming, since tool calls can't be streamed)
+        mcp_tools = _load_mcp_tools(state.get("user_id", "demo_user"))
+
+        if mcp_tools:
+            import time
+            all_tools = [web_search, scrape_url] + mcp_tools
+            agent = create_react_agent(llm, tools=all_tools)
+            
+            full_reply = ""
+            tool_start_times = {}
+            for update in agent.stream({"messages": messages}, stream_mode="updates"):
+                if "agent" in update:
+                    new_msgs = update["agent"]["messages"]
+                    msg = new_msgs[-1] if isinstance(new_msgs, list) else new_msgs
+                    
+                    if hasattr(msg, "tool_calls") and msg.tool_calls:
+                        for tc in msg.tool_calls:
+                            tool_id = tc.get("id") or "unknown"
+                            tool_start_times[tool_id] = time.time()
+                            
+                            args_str = json.dumps(tc.get("args", {}), indent=4)
+                            tool_md = (
+                                f"\n\nUser\n │\n ▼\nLLM\n │\n ▼\n"
+                                f"Selected Tool:\n**{tc['name']}**\n\n"
+                                f"Arguments:\n```json\n{args_str}\n```\n\n"
+                            )
+                            yield tool_md
+                            full_reply += tool_md
+                    elif hasattr(msg, "content") and msg.content:
+                        yield msg.content
+                        full_reply += msg.content
+                        
+                elif "tools" in update:
+                    new_msgs = update["tools"]["messages"]
+                    msgs = new_msgs if isinstance(new_msgs, list) else [new_msgs]
+                    for msg in msgs:
+                        latency_ms = 0
+                        if hasattr(msg, "tool_call_id") and msg.tool_call_id in tool_start_times:
+                            latency_ms = int((time.time() - tool_start_times[msg.tool_call_id]) * 1000)
+                        
+                        status = "Failed" if (hasattr(msg, "status") and msg.status == "error") else "Success"
+                        tool_res_md = f"Latency: {latency_ms} ms\n\nStatus: {status}\n\n---\n\n"
+                        yield tool_res_md
+                        full_reply += tool_res_md
+        else:
+            # Original streaming path
+            full_reply = ""
+            for chunk in llm.stream(messages):
+                piece = chunk.content or ""
+                if piece:
+                    full_reply += piece
+                    yield piece
+
+        # Persist after streaming completes — same as answer_node
+        history.append({"role": "user", "content": user_msg})
+        history.append({"role": "ai",   "content": full_reply})
+        save_chat_history(session_id, history[-10:])
+
+    except Exception as e:
+        print("GRAPH STREAM ERROR:", e)
+        yield "⚠️ AI service unavailable"
 # ===========================
 def chat(user_msg: str, session_id: str, file_id: str = None) -> str:
     try:
@@ -473,6 +688,7 @@ def chat(user_msg: str, session_id: str, file_id: str = None) -> str:
             "user_msg":       user_msg,
             "session_id":     session_id,
             "file_id":        file_id,
+            "user_id":        "demo_user",
             "has_urls":       False,
             "needs_search":   False,
             "has_docs":       False,

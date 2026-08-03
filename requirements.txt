@@ -1,12 +1,12 @@
 # ===========================
-#  API FRAMEWORK
+# API FRAMEWORK
 # ===========================
 fastapi
 uvicorn[standard]
 python-multipart
 
 # ===========================
-#  LANGCHAIN ECOSYSTEM
+# LANGCHAIN ECOSYSTEM
 # ===========================
 langchain
 langchain-core
@@ -15,61 +15,92 @@ langchain-community
 langchain-qdrant
 
 # ===========================
-#  LANGGRAPH  ← NEW
+# LANGGRAPH
 # ===========================
 langgraph
-langgraph-checkpoint          # state persistence between graph runs
-langgraph-checkpoint-redis    # Redis-backed checkpointing for LangGraph ← NEW
+langgraph-checkpoint
+langgraph-checkpoint-redis
 
 # ===========================
-#  OPENAI
+# LLM PROVIDERS
 # ===========================
 openai
 tiktoken
 
 # ===========================
-#  WEB SEARCH & SCRAPING
+# DEEPGRAM (STT + TTS)
+# ===========================
+deepgram-sdk>=3.11.0
+
+# ===========================
+# WEB SEARCH & SCRAPING
 # ===========================
 tavily-python>=0.3.0
 beautifulsoup4>=4.12.0
 requests>=2.31.0
-lxml>=5.0.0
 httpx
-playwright>=1.44.0            # ← NEW: headless browser fallback for JS-rendered pages (SPAs/dashboards)
+lxml>=5.0.0
+playwright>=1.44.0
 
 # ===========================
-#  RAG CORE
+# RAG
 # ===========================
 qdrant-client
 sentence-transformers
 pypdf
 unstructured
-tiktoken
-
-# ===========================
-#  ADVANCED RAG
-# ===========================
 rank-bm25
 numpy
 scikit-learn
 whoosh
 
 # ===========================
-#  REDIS  ← NEW
+# DATABASE
 # ===========================
-redis>=5.0.0                  # async-ready Redis client (replaces redis-py)
-hiredis>=2.3.0                # C-accelerated Redis parser (faster serialization)
-
-# ===========================
-#  POSTGRES / ORM
-# ===========================
-sqlalchemy
+sqlalchemy>=2.0
 psycopg2-binary
 alembic
 
 # ===========================
-#  ENV & VALIDATION
+# REDIS
+# ===========================
+redis[hiredis]>=5.0.0
+
+# ===========================
+# ENVIRONMENT
 # ===========================
 python-dotenv
-pydantic
-pydantic-settings              # ← NEW: for typed settings/config management
+pydantic>=2.0
+pydantic-settings
+
+# ===========================
+# AUDIO
+# ===========================
+ffmpeg-python
+soundfile
+pydub
+
+# ===========================
+# WEBSOCKETS
+# ===========================
+websockets
+
+# ===========================
+# MCP CLIENT
+# ===========================
+fastmcp>=2.0.0
+langchain-mcp-adapters>=0.1.0
+mcp>=1.0.0
+
+# ===========================
+# MCP UTILITIES
+# ===========================
+jsonschema
+anyio
+tenacity
+
+# ===========================
+# UTILITIES
+# ===========================
+orjson
+aiofiles

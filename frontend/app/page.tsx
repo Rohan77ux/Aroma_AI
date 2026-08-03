@@ -23,10 +23,94 @@ type Session = {
 };
 
 const API = "http://127.0.0.1:8000";
+// Derive the WS origin from the HTTP API origin (http -> ws, https -> wss)
+const WS_API = API.replace(/^http/, "ws");
 
 function generateId() {
   return Math.random().toString(36).slice(2, 10);
 }
+
+// ── Voice pipeline: mic capture (AudioWorklet -> PCM16 @16kHz) ─
+// Inlined as a string + Blob URL so we don't need a separate worklet
+// file on disk. Runs on the audio rendering thread; downsamples
+// whatever the browser's native sample rate is down to 16kHz and
+// posts raw Int16 PCM frames back to the main thread.
+const PCM_WORKLET_CODE = `
+class PCMProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.targetSampleRate = 16000;
+    this.ratio = sampleRate / this.targetSampleRate;
+    this.buffer = [];
+  }
+  process(inputs) {
+    const input = inputs[0];
+    if (input && input.length > 0) {
+      const channelData = input[0];
+      for (let i = 0; i < channelData.length; i++) {
+        this.buffer.push(channelData[i]);
+      }
+      const outLength = Math.floor(this.buffer.length / this.ratio);
+      if (outLength > 0) {
+        const pcm16 = new Int16Array(outLength);
+        for (let i = 0; i < outLength; i++) {
+          const srcIndex = Math.floor(i * this.ratio);
+          let s = this.buffer[srcIndex];
+          s = Math.max(-1, Math.min(1, s));
+          pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+        }
+        this.port.postMessage(pcm16.buffer, [pcm16.buffer]);
+        this.buffer = this.buffer.slice(Math.floor(outLength * this.ratio));
+      }
+    }
+    return true;
+  }
+}
+registerProcessor("pcm-processor", PCMProcessor);
+`;
+
+// ── Gapless PCM16 @16kHz playback queue for incoming TTS audio ──
+// class PCMPlayer {
+//   private audioContext: AudioContext;
+//   private sampleRate: number;
+//   private nextStartTime: number;
+
+//   constructor(audioContext: AudioContext, sampleRate = 16000) {
+//     this.audioContext = audioContext;
+//     this.sampleRate = sampleRate;
+//     this.nextStartTime = 0;
+//   }
+
+//   playChunk(int16Buffer: ArrayBuffer) {
+//     const int16 = new Int16Array(int16Buffer);
+//     if (int16.length === 0) return;
+
+//     const float32 = new Float32Array(int16.length);
+//     for (let i = 0; i < int16.length; i++) {
+//       float32[i] = int16[i] / 0x8000;
+//     }
+
+//     const audioBuffer = this.audioContext.createBuffer(
+//       1,
+//       float32.length,
+//       this.sampleRate,
+//     );
+//     audioBuffer.copyToChannel(float32, 0);
+
+//     const source = this.audioContext.createBufferSource();
+//     source.buffer = audioBuffer;
+//     source.connect(this.audioContext.destination);
+
+//     const now = this.audioContext.currentTime;
+//     const startTime = Math.max(now, this.nextStartTime);
+//     source.start(startTime);
+//     this.nextStartTime = startTime + audioBuffer.duration;
+//   }
+
+//   reset() {
+//     this.nextStartTime = 0;
+//   }
+// }
 
 // ── Copy-to-clipboard button (used on code blocks) ─────────────
 function CopyButton({ text }: { text: string }) {
@@ -53,12 +137,12 @@ function CopyButton({ text }: { text: string }) {
     <button
       onClick={handleCopy}
       className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[12px] font-medium
-        text-slate-500 hover:text-slate-800 transition-colors duration-150"
+        text-[#8a8579] hover:text-[#3d3929] transition-colors duration-150"
     >
       {copied ? (
         <>
           <svg
-            className="w-3.5 h-3.5 text-emerald-500"
+            className="w-3.5 h-3.5 text-[#6a8f6b]"
             fill="none"
             stroke="currentColor"
             viewBox="0 0 24 24"
@@ -107,9 +191,9 @@ function CodeBlock({
   const languageLabel = language.toUpperCase();
 
   return (
-    <div className="my-3 rounded-2xl overflow-hidden border border-slate-200 bg-[#fbfbfc]">
-      <div className="flex items-center justify-between px-3 py-2 bg-white border-b border-slate-200">
-        <span className="text-[11px] font-semibold text-slate-500 px-2.5 py-1 rounded-lg bg-slate-100">
+    <div className="my-3 rounded-2xl overflow-hidden border border-[#e8e4d9] bg-[#faf9f5]">
+      <div className="flex items-center justify-between px-3 py-2 bg-white border-b border-[#e8e4d9]">
+        <span className="text-[11px] font-semibold text-[#8a8579] px-2.5 py-1 rounded-lg bg-[#f0eee5]">
           {languageLabel}
         </span>
         <CopyButton text={codeText} />
@@ -126,7 +210,7 @@ function CodeBlock({
           lineHeight: 1.65,
         }}
         lineNumberStyle={{
-          color: "#cbd5e1",
+          color: "#d3cfc2",
           minWidth: "2em",
           paddingRight: "1em",
           userSelect: "none",
@@ -150,7 +234,7 @@ function ShareButton({ getShareText }: { getShareText: () => string }) {
     if (typeof navigator !== "undefined" && (navigator as any).share) {
       try {
         await (navigator as any).share({
-          title: "AI Chat Helper conversation",
+          title: "Aroma AI conversation",
           text,
         });
         return;
@@ -179,11 +263,11 @@ function ShareButton({ getShareText }: { getShareText: () => string }) {
     <button
       onClick={handleShare}
       title="Share conversation"
-      className="w-9 h-9 flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors duration-150"
+      className="w-9 h-9 flex items-center justify-center rounded-xl text-[#a8a294] hover:text-[#3d3929] hover:bg-[#f0eee5] transition-colors duration-150"
     >
       {status === "copied" ? (
         <svg
-          className="w-4 h-4 text-emerald-500"
+          className="w-4 h-4 text-[#6a8f6b]"
           fill="none"
           stroke="currentColor"
           viewBox="0 0 24 24"
@@ -218,18 +302,18 @@ function ShareButton({ getShareText }: { getShareText: () => string }) {
 function ThinkingBubble() {
   return (
     <div className="flex items-start gap-3">
-      <div className="flex-shrink-0 w-8 h-8 rounded-full bg-gradient-to-br from-orange-400 to-rose-500 flex items-center justify-center shadow-sm">
+      <div className="flex-shrink-0 w-8 h-8 rounded-full bg-[#cc785c] flex items-center justify-center shadow-sm">
         <span className="text-xs font-bold text-white">A</span>
       </div>
-      <div className="bg-white border border-slate-200 rounded-2xl rounded-tl-sm px-5 py-3.5 shadow-sm">
+      <div className="bg-white border border-[#e8e4d9] rounded-2xl rounded-tl-sm px-5 py-3.5 shadow-sm">
         <div className="flex items-center gap-1.5">
-          <span className="text-[10.5px] text-slate-400 font-medium tracking-[0.18em] uppercase mr-2">
+          <span className="text-[10.5px] text-[#a8a294] font-medium tracking-[0.18em] uppercase mr-2">
             Thinking
           </span>
           {[0, 1, 2].map((i) => (
             <span
               key={i}
-              className="w-1.5 h-1.5 rounded-full bg-orange-400"
+              className="w-1.5 h-1.5 rounded-full bg-[#cc785c]"
               style={{
                 animation: `dot-pulse 1.4s ease-in-out ${i * 0.2}s infinite`,
               }}
@@ -248,7 +332,7 @@ function RecordingIndicator() {
       {Array.from({ length: 5 }).map((_, i) => (
         <span
           key={i}
-          className="w-[3px] bg-gradient-to-b from-rose-400 to-rose-500 rounded-full"
+          className="w-[3px] bg-[#c25c4a] rounded-full"
           style={{
             height: `${10 + (i % 3) * 6}px`,
             animation: `wave 0.7s ease-in-out ${i * 0.1}s infinite alternate`,
@@ -264,15 +348,18 @@ function NavItem({
   icon,
   label,
   active,
+  onClick,
 }: {
   icon: React.ReactNode;
   label: string;
   active?: boolean;
+  onClick?: () => void;
 }) {
   return (
     <button
+      onClick={onClick}
       className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-[13px] font-medium transition-colors duration-150
-        ${active ? "bg-white text-slate-900 shadow-sm border border-slate-200" : "text-slate-500 hover:text-slate-800 hover:bg-white/60"}`}
+        ${active ? "bg-white text-[#3d3929] shadow-sm border border-[#e8e4d9]" : "text-[#8a8579] hover:text-[#3d3929] hover:bg-white/60"}`}
     >
       <span className="flex items-center gap-2.5">
         {icon}
@@ -296,18 +383,18 @@ function HistoryItem({
     <button
       onClick={onClick}
       className={`w-full flex items-start gap-2.5 text-left px-3 py-2.5 rounded-xl transition-colors duration-150
-        ${active ? "bg-orange-50 border border-orange-200" : "hover:bg-slate-50 border border-transparent"}`}
+        ${active ? "bg-[#f5ecdf] border border-[#e8d4b8]" : "hover:bg-[#faf9f5] border border-transparent"}`}
     >
       <span
         className={`mt-0.5 w-3.5 h-3.5 rounded-[5px] border flex-shrink-0 ${
-          active ? "bg-orange-400 border-orange-400" : "border-slate-300"
+          active ? "bg-[#cc785c] border-[#cc785c]" : "border-[#d3cfc2]"
         }`}
       />
       <span className="min-w-0">
-        <p className="text-[12.5px] font-semibold text-slate-700 truncate">
+        <p className="text-[12.5px] font-semibold text-[#5a5648] truncate">
           {session.title || "New conversation"}
         </p>
-        <p className="text-[11px] text-slate-400 truncate mt-0.5">
+        <p className="text-[11px] text-[#a8a294] truncate mt-0.5">
           {new Date(session.created_at).toLocaleDateString("en-US", {
             month: "short",
             day: "numeric",
@@ -338,7 +425,7 @@ function FileAttachmentBubble({
     return (
       <div className="flex justify-end mb-1">
         <div
-          className="max-w-[72%] rounded-2xl rounded-tr-sm overflow-hidden cursor-pointer border border-slate-200 hover:border-orange-300 transition-all duration-300 group relative shadow-sm"
+          className="max-w-[72%] rounded-2xl rounded-tr-sm overflow-hidden cursor-pointer border border-[#e8e4d9] hover:border-[#cc785c] transition-all duration-300 group relative shadow-sm"
           onClick={handleOpen}
         >
           <img
@@ -358,12 +445,12 @@ function FileAttachmentBubble({
     <div className="flex justify-end mb-1">
       <button
         onClick={handleOpen}
-        className="flex items-center gap-3 bg-orange-50 hover:bg-orange-100 border border-orange-200 px-4 py-3 rounded-2xl rounded-tr-sm transition-all duration-200 group max-w-[72%]"
+        className="flex items-center gap-3 bg-[#f5ecdf] hover:bg-[#f0e3cf] border border-[#e8d4b8] px-4 py-3 rounded-2xl rounded-tr-sm transition-all duration-200 group max-w-[72%]"
       >
-        <div className="flex-shrink-0 w-9 h-9 rounded-xl bg-orange-100 group-hover:bg-orange-200 transition flex items-center justify-center">
+        <div className="flex-shrink-0 w-9 h-9 rounded-xl bg-[#ecdcc2] group-hover:bg-[#e4cfae] transition flex items-center justify-center">
           {isPDF ? (
             <svg
-              className="w-5 h-5 text-orange-500"
+              className="w-5 h-5 text-[#b35f3f]"
               fill="none"
               stroke="currentColor"
               viewBox="0 0 24 24"
@@ -377,7 +464,7 @@ function FileAttachmentBubble({
             </svg>
           ) : (
             <svg
-              className="w-5 h-5 text-orange-500"
+              className="w-5 h-5 text-[#b35f3f]"
               fill="none"
               stroke="currentColor"
               viewBox="0 0 24 24"
@@ -392,10 +479,10 @@ function FileAttachmentBubble({
           )}
         </div>
         <div className="flex-1 min-w-0 text-left">
-          <p className="text-slate-700 text-[13px] font-medium truncate">
+          <p className="text-[#3d3929] text-[13px] font-medium truncate">
             {attachedFile.name}
           </p>
-          <p className="text-slate-400 text-[11px] mt-0.5 flex items-center gap-1">
+          <p className="text-[#a8a294] text-[11px] mt-0.5 flex items-center gap-1">
             <span>
               {isPDF ? "PDF" : attachedFile.type.split("/")[1]?.toUpperCase()}
             </span>
@@ -433,8 +520,8 @@ function MessageActions({
         onClick={() => setFeedback(feedback === "up" ? null : "up")}
         className={`w-7 h-7 flex items-center justify-center rounded-lg transition-colors ${
           feedback === "up"
-            ? "text-emerald-500 bg-emerald-50"
-            : "text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+            ? "text-[#6a8f6b] bg-[#eaf2ea]"
+            : "text-[#a8a294] hover:text-[#3d3929] hover:bg-[#f0eee5]"
         }`}
       >
         <svg
@@ -455,8 +542,8 @@ function MessageActions({
         onClick={() => setFeedback(feedback === "down" ? null : "down")}
         className={`w-7 h-7 flex items-center justify-center rounded-lg transition-colors ${
           feedback === "down"
-            ? "text-rose-500 bg-rose-50"
-            : "text-slate-400 hover:text-slate-700 hover:bg-slate-100"
+            ? "text-[#c2554a] bg-[#fbeae8]"
+            : "text-[#a8a294] hover:text-[#3d3929] hover:bg-[#f0eee5]"
         }`}
       >
         <svg
@@ -475,12 +562,12 @@ function MessageActions({
       </button>
       <button
         onClick={handleCopy}
-        className="w-7 h-7 flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors"
+        className="w-7 h-7 flex items-center justify-center rounded-lg text-[#a8a294] hover:text-[#3d3929] hover:bg-[#f0eee5] transition-colors"
         title="Copy response"
       >
         {copied ? (
           <svg
-            className="w-3.5 h-3.5 text-emerald-500"
+            className="w-3.5 h-3.5 text-[#6a8f6b]"
             fill="none"
             stroke="currentColor"
             viewBox="0 0 24 24"
@@ -511,7 +598,7 @@ function MessageActions({
       {onRegenerate && (
         <button
           onClick={onRegenerate}
-          className="flex items-center gap-1.5 ml-2 px-2.5 py-1 rounded-lg text-[12px] font-medium text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors"
+          className="flex items-center gap-1.5 ml-2 px-2.5 py-1 rounded-lg text-[12px] font-medium text-[#a8a294] hover:text-[#3d3929] hover:bg-[#f0eee5] transition-colors"
         >
           <svg
             className="w-3.5 h-3.5"
@@ -553,7 +640,7 @@ function ChatMessage({
         )}
         {msg.content && (
           <div className="flex justify-end">
-            <div className="max-w-[72%] bg-slate-900 text-white px-4 py-3 rounded-2xl rounded-tr-sm text-sm leading-relaxed">
+            <div className="max-w-[72%] bg-[#3d3929] text-white px-4 py-3 rounded-2xl rounded-tr-sm text-sm leading-relaxed">
               {msg.content}
             </div>
           </div>
@@ -564,20 +651,20 @@ function ChatMessage({
 
   return (
     <div className="flex items-start gap-3">
-      <div className="flex-shrink-0 w-8 h-8 rounded-full bg-gradient-to-br from-orange-400 to-rose-500 flex items-center justify-center shadow-sm mt-0.5">
+      <div className="flex-shrink-0 w-8 h-8 rounded-full bg-[#cc785c] flex items-center justify-center shadow-sm mt-0.5">
         <span className="text-xs font-bold text-white">A</span>
       </div>
       <div className="flex-1 min-w-0">
-        <div className="bg-white border border-slate-200 rounded-2xl rounded-tl-sm px-5 py-4 shadow-sm">
+        <div className="bg-white border border-[#e8e4d9] rounded-2xl rounded-tl-sm px-5 py-4 shadow-sm">
           <div
             className="prose prose-sm max-w-none leading-relaxed
-              prose-p:text-slate-700 prose-p:leading-relaxed
-              prose-headings:text-slate-900 prose-headings:font-semibold
-              prose-code:bg-orange-50 prose-code:text-orange-600 prose-code:px-1.5 prose-code:py-0.5 prose-code:rounded prose-code:text-xs prose-code:before:content-[''] prose-code:after:content-['']
-              prose-a:text-orange-600 prose-a:no-underline hover:prose-a:underline
-              prose-strong:text-slate-900 prose-li:text-slate-700
+              prose-p:text-[#3d3929] prose-p:leading-relaxed
+              prose-headings:text-[#262420] prose-headings:font-semibold
+              prose-code:bg-[#f5ecdf] prose-code:text-[#b35f3f] prose-code:px-1.5 prose-code:py-0.5 prose-code:rounded prose-code:text-xs prose-code:before:content-[''] prose-code:after:content-['']
+              prose-a:text-[#b35f3f] prose-a:no-underline hover:prose-a:underline
+              prose-strong:text-[#262420] prose-li:text-[#3d3929]
               prose-ul:space-y-1 prose-ol:space-y-1
-              prose-blockquote:border-l-orange-400 prose-blockquote:text-slate-500"
+              prose-blockquote:border-l-[#cc785c] prose-blockquote:text-[#8a8579]"
           >
             <ReactMarkdown
               remarkPlugins={[remarkGfm]}
@@ -636,7 +723,7 @@ function FileChip({ file, onRemove }: { file: File; onRemove: () => void }) {
   }, [file, isImage]);
 
   return (
-    <div className="flex items-center gap-2 bg-white border border-slate-200 px-2.5 py-1.5 rounded-xl max-w-[220px] group shadow-sm">
+    <div className="flex items-center gap-2 bg-white border border-[#e8e4d9] px-2.5 py-1.5 rounded-xl max-w-[220px] group shadow-sm">
       {isImage && preview ? (
         <img
           src={preview}
@@ -645,11 +732,11 @@ function FileChip({ file, onRemove }: { file: File; onRemove: () => void }) {
         />
       ) : (
         <div
-          className={`w-7 h-7 rounded-lg flex items-center justify-center flex-shrink-0 ${isPDF ? "bg-rose-50" : "bg-orange-50"}`}
+          className={`w-7 h-7 rounded-lg flex items-center justify-center flex-shrink-0 ${isPDF ? "bg-[#fbeae8]" : "bg-[#f5ecdf]"}`}
         >
           {isPDF ? (
             <svg
-              className="w-3.5 h-3.5 text-rose-500"
+              className="w-3.5 h-3.5 text-[#c2554a]"
               fill="none"
               stroke="currentColor"
               viewBox="0 0 24 24"
@@ -663,7 +750,7 @@ function FileChip({ file, onRemove }: { file: File; onRemove: () => void }) {
             </svg>
           ) : (
             <svg
-              className="w-3.5 h-3.5 text-orange-500"
+              className="w-3.5 h-3.5 text-[#b35f3f]"
               fill="none"
               stroke="currentColor"
               viewBox="0 0 24 24"
@@ -679,16 +766,16 @@ function FileChip({ file, onRemove }: { file: File; onRemove: () => void }) {
         </div>
       )}
       <div className="flex-1 min-w-0">
-        <p className="text-[11px] text-slate-600 truncate leading-tight">
+        <p className="text-[11px] text-[#5a5648] truncate leading-tight">
           {file.name}
         </p>
-        <p className="text-[10px] text-slate-400">
+        <p className="text-[10px] text-[#a8a294]">
           {(file.size / 1024).toFixed(0)} KB
         </p>
       </div>
       <button
         onClick={onRemove}
-        className="ml-1 text-slate-300 hover:text-slate-600 transition flex-shrink-0 opacity-0 group-hover:opacity-100"
+        className="ml-1 text-[#c9c4b5] hover:text-[#5a5648] transition flex-shrink-0 opacity-0 group-hover:opacity-100"
       >
         <svg
           className="w-3.5 h-3.5"
@@ -711,10 +798,10 @@ function FileChip({ file, onRemove }: { file: File; onRemove: () => void }) {
 // ── Drag overlay ───────────────────────────────────────────────
 function DragOverlay() {
   return (
-    <div className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-white/92 backdrop-blur-md border-2 border-dashed border-orange-300 pointer-events-none">
-      <div className="w-16 h-16 rounded-2xl bg-orange-50 border border-orange-200 flex items-center justify-center mb-4 animate-[float_2.4s_ease-in-out_infinite]">
+    <div className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-[#faf9f5]/92 backdrop-blur-md border-2 border-dashed border-[#e0c5a3] pointer-events-none">
+      <div className="w-16 h-16 rounded-2xl bg-[#f5ecdf] border border-[#e8d4b8] flex items-center justify-center mb-4 animate-[float_2.4s_ease-in-out_infinite]">
         <svg
-          className="w-8 h-8 text-orange-500"
+          className="w-8 h-8 text-[#cc785c]"
           fill="none"
           stroke="currentColor"
           viewBox="0 0 24 24"
@@ -727,10 +814,10 @@ function DragOverlay() {
           />
         </svg>
       </div>
-      <p className="text-slate-800 font-semibold text-base tracking-tight">
+      <p className="text-[#262420] font-semibold text-base tracking-tight">
         Drop your file here
       </p>
-      <p className="text-slate-400 text-sm mt-1">PDF or image</p>
+      <p className="text-[#a8a294] text-sm mt-1">PDF or image</p>
     </div>
   );
 }
@@ -746,13 +833,13 @@ function EmptyState({ onSuggestion }: { onSuggestion: (s: string) => void }) {
 
   return (
     <div className="relative flex flex-col items-center justify-center h-full px-6 text-center select-none">
-      <div className="relative w-14 h-14 rounded-2xl bg-gradient-to-br from-orange-400 to-rose-500 flex items-center justify-center shadow-md mb-5">
+      <div className="relative w-14 h-14 rounded-2xl bg-[#cc785c] flex items-center justify-center shadow-md mb-5">
         <span className="text-xl font-black text-white">A</span>
       </div>
-      <h2 className="text-[22px] font-semibold text-slate-800 mb-2 tracking-tight">
+      <h2 className="text-[22px] font-semibold text-[#262420] mb-2 tracking-tight">
         How can I help you today?
       </h2>
-      <p className="text-slate-400 text-[13px] mb-8 max-w-xs leading-relaxed">
+      <p className="text-[#a8a294] text-[13px] mb-8 max-w-xs leading-relaxed">
         Ask anything, upload a PDF or image, or speak your question.
       </p>
       <div className="grid grid-cols-2 gap-2.5 w-full max-w-sm">
@@ -760,14 +847,259 @@ function EmptyState({ onSuggestion }: { onSuggestion: (s: string) => void }) {
           <button
             key={s.text}
             onClick={() => onSuggestion(s.text)}
-            className="bg-white border border-slate-200 hover:border-orange-300
-              text-slate-500 hover:text-slate-800 text-[12px] text-left px-3.5 py-3 rounded-xl
+            className="bg-white border border-[#e8e4d9] hover:border-[#e0c5a3]
+              text-[#5a5648] hover:text-[#262420] text-[12px] text-left px-3.5 py-3 rounded-xl
               transition-colors duration-150 leading-snug flex items-start gap-2.5 shadow-sm"
           >
             <span className="text-base leading-none mt-0.5">{s.icon}</span>
             <span>{s.text}</span>
           </button>
         ))}
+      </div>
+    </div>
+  );
+}
+
+// ── MCP Settings Modal ─────────────────────────────────────────
+function MCPSettingsModal({ onClose }: { onClose: () => void }) {
+  const [servers, setServers] = useState<any[]>([]);
+  const [isAdding, setIsAdding] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [testResults, setTestResults] = useState<Record<string, { reachable: boolean; error?: string }>>({});
+
+  // Add Server Form State
+  const [name, setName] = useState("");
+  const [transport, setTransport] = useState<"http" | "stdio" | "sse">("stdio");
+  const [url, setUrl] = useState("");
+  const [headersJson, setHeadersJson] = useState("");
+  const [command, setCommand] = useState("");
+  const [args, setArgs] = useState("");
+  const [addingError, setAddingError] = useState("");
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const fetchServers = async () => {
+    setLoading(true);
+    try {
+      const res = await axios.get(`${API}/mcp/servers`);
+      setServers(res.data);
+    } catch (err: any) {
+      setError(err.response?.data?.detail || err.message || "Failed to fetch servers");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchServers();
+  }, []);
+
+  const handleToggle = async (id: string, currentlyEnabled: boolean) => {
+    try {
+      const endpoint = currentlyEnabled ? "disable" : "enable";
+      await axios.post(`${API}/mcp/servers/${id}/${endpoint}`);
+      fetchServers();
+    } catch (err: any) {
+      alert("Failed to toggle server: " + (err.response?.data?.detail || err.message));
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    if (!confirm("Are you sure you want to delete this server?")) return;
+    try {
+      await axios.delete(`${API}/mcp/servers/${id}`);
+      fetchServers();
+    } catch (err: any) {
+      alert("Failed to delete server: " + (err.response?.data?.detail || err.message));
+    }
+  };
+
+  const handleTest = async (id: string) => {
+    setTestResults((prev) => ({ ...prev, [id]: { reachable: false, error: "Testing..." } }));
+    try {
+      const res = await axios.post(`${API}/mcp/servers/${id}/test`);
+      setTestResults((prev) => ({ ...prev, [id]: res.data }));
+    } catch (err: any) {
+      setTestResults((prev) => ({
+        ...prev,
+        [id]: { reachable: false, error: err.response?.data?.detail || err.message },
+      }));
+    }
+  };
+
+  const handleAddServer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAddingError("");
+    setIsSubmitting(true);
+    try {
+      const payload: any = { name, transport };
+      if (transport === "http" || transport === "sse") {
+        if (!url) throw new Error(`URL is required for ${transport.toUpperCase()} transport`);
+        payload.url = url;
+        if (headersJson.trim()) {
+          try {
+            payload.headers = JSON.parse(headersJson);
+          } catch (e) {
+            throw new Error("Headers must be valid JSON");
+          }
+        }
+      } else {
+        if (!command) throw new Error("Command is required for STDIO transport");
+        payload.command = command;
+        payload.args = args.split(",").map((a) => a.trim()).filter((a) => a);
+      }
+      await axios.post(`${API}/mcp/servers`, payload);
+      setIsAdding(false);
+      setName("");
+      setUrl("");
+      setHeadersJson("");
+      setCommand("");
+      setArgs("");
+      fetchServers();
+    } catch (err: any) {
+      setAddingError(err.response?.data?.detail || err.message || "Failed to add server");
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 bg-black/40 z-[100] flex items-center justify-center p-4">
+      <div className="bg-white rounded-2xl w-full max-w-2xl max-h-[85vh] overflow-hidden flex flex-col shadow-2xl animate-fade-in-up">
+        <div className="flex items-center justify-between px-6 py-4 border-b border-[#e8e4d9]">
+          <h2 className="text-[17px] font-semibold text-[#262420]">MCP Servers</h2>
+          <button onClick={onClose} className="p-1.5 text-[#a8a294] hover:bg-[#f0eee5] rounded-lg transition-colors">
+            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M6 18L18 6M6 6l12 12" /></svg>
+          </button>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-6 bg-[#faf9f5]">
+          {isAdding ? (
+            <form onSubmit={handleAddServer} className="bg-white p-5 rounded-xl border border-[#e8e4d9] shadow-sm">
+              <h3 className="text-[15px] font-semibold mb-4 text-[#262420]">Add New Server</h3>
+              {addingError && <div className="mb-4 p-3 bg-red-50 text-red-600 text-sm rounded-lg border border-red-100">{addingError}</div>}
+              
+              <div className="space-y-4">
+                <div>
+                  <label className="block text-[13px] font-medium text-[#5a5648] mb-1.5">Server Name</label>
+                  <input type="text" value={name} onChange={e => setName(e.target.value)} required placeholder="e.g. github-mcp" className="w-full bg-[#f8f7f3] border border-[#e3dfd1] rounded-lg px-3 py-2 text-[14px] text-[#262420] outline-none focus:border-[#c5b599] transition-colors" />
+                </div>
+                
+                <div>
+                  <label className="block text-[13px] font-medium text-[#5a5648] mb-1.5">Transport Type</label>
+                  <div className="flex gap-4">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input type="radio" checked={transport === 'stdio'} onChange={() => setTransport('stdio')} className="text-[#cc785c] focus:ring-[#cc785c]" />
+                      <span className="text-[14px] text-[#3d3929]">STDIO</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input type="radio" checked={transport === 'http'} onChange={() => setTransport('http')} className="text-[#cc785c] focus:ring-[#cc785c]" />
+                      <span className="text-[14px] text-[#3d3929]">HTTP</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input type="radio" checked={transport === 'sse'} onChange={() => setTransport('sse')} className="text-[#cc785c] focus:ring-[#cc785c]" />
+                      <span className="text-[14px] text-[#3d3929]">SSE</span>
+                    </label>
+                  </div>
+                </div>
+
+                {transport === 'http' || transport === 'sse' ? (
+                  <div className="space-y-4">
+                    <div>
+                      <label className="block text-[13px] font-medium text-[#5a5648] mb-1.5">Server URL</label>
+                      <input type="url" value={url} onChange={e => setUrl(e.target.value)} required placeholder="http://localhost:8000/mcp" className="w-full bg-[#f8f7f3] border border-[#e3dfd1] rounded-lg px-3 py-2 text-[14px] text-[#262420] outline-none focus:border-[#c5b599] transition-colors" />
+                    </div>
+                    <div>
+                      <label className="block text-[13px] font-medium text-[#5a5648] mb-1.5">Headers (JSON)</label>
+                      <textarea value={headersJson} onChange={e => setHeadersJson(e.target.value)} placeholder='{"Authorization": "Bearer YOUR_TOKEN"}' rows={2} className="w-full bg-[#f8f7f3] border border-[#e3dfd1] rounded-lg px-3 py-2 text-[14px] text-[#262420] outline-none focus:border-[#c5b599] transition-colors font-mono" />
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div>
+                      <label className="block text-[13px] font-medium text-[#5a5648] mb-1.5">Command</label>
+                      <input type="text" value={command} onChange={e => setCommand(e.target.value)} required placeholder="e.g. npx, python, node" className="w-full bg-[#f8f7f3] border border-[#e3dfd1] rounded-lg px-3 py-2 text-[14px] text-[#262420] outline-none focus:border-[#c5b599] transition-colors" />
+                    </div>
+                    <div>
+                      <label className="block text-[13px] font-medium text-[#5a5648] mb-1.5">Arguments (comma-separated)</label>
+                      <input type="text" value={args} onChange={e => setArgs(e.target.value)} placeholder="e.g. -y, @modelcontextprotocol/server-github" className="w-full bg-[#f8f7f3] border border-[#e3dfd1] rounded-lg px-3 py-2 text-[14px] text-[#262420] outline-none focus:border-[#c5b599] transition-colors" />
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="mt-6 flex justify-end gap-3">
+                <button type="button" onClick={() => setIsAdding(false)} className="px-4 py-2 text-[13px] font-medium text-[#5a5648] hover:text-[#262420] hover:bg-[#f0eee5] rounded-xl transition-colors">Cancel</button>
+                <button type="submit" disabled={isSubmitting} className="px-4 py-2 bg-[#262420] hover:bg-[#3d3929] text-white text-[13px] font-medium rounded-xl transition-colors disabled:opacity-50">
+                  {isSubmitting ? "Adding..." : "Add Server"}
+                </button>
+              </div>
+            </form>
+          ) : (
+            <>
+              {error && <div className="mb-4 p-4 bg-red-50 text-red-600 text-sm rounded-xl border border-red-100">{error}</div>}
+              
+              {loading ? (
+                <div className="flex justify-center items-center py-12"><div className="w-6 h-6 border-2 border-[#e3dfd1] border-t-[#cc785c] rounded-full animate-spin" /></div>
+              ) : servers.length === 0 ? (
+                <div className="text-center py-12">
+                  <div className="w-12 h-12 mx-auto bg-[#f0eee5] rounded-full flex items-center justify-center mb-4"><svg className="w-6 h-6 text-[#8a8579]" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M5 12h14M12 5l7 7-7 7"/></svg></div>
+                  <h3 className="text-[15px] font-medium text-[#262420] mb-1">No MCP servers</h3>
+                  <p className="text-[13px] text-[#8a8579] mb-5">Connect external tools and APIs using the Model Context Protocol.</p>
+                  <button onClick={() => setIsAdding(true)} className="inline-flex items-center gap-2 px-4 py-2 bg-[#262420] hover:bg-[#3d3929] text-white text-[13px] font-medium rounded-xl transition-colors"><svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4"/></svg>Add Server</button>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="flex justify-between items-center mb-4">
+                    <span className="text-[13px] font-medium text-[#8a8579]">{servers.length} Connected {servers.length === 1 ? 'Server' : 'Servers'}</span>
+                    <button onClick={() => setIsAdding(true)} className="flex items-center gap-1.5 text-[13px] font-medium text-[#262420] hover:text-[#cc785c] transition-colors"><svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4"/></svg>Add New</button>
+                  </div>
+                  
+                  {servers.map(server => (
+                    <div key={server.id} className="bg-white border border-[#e8e4d9] rounded-xl p-4 shadow-sm flex flex-col gap-3 transition-shadow hover:shadow-md">
+                      <div className="flex items-start justify-between gap-4">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2.5 mb-1">
+                            <h4 className="text-[15px] font-semibold text-[#262420] truncate">{server.name}</h4>
+                            <span className="px-2 py-0.5 text-[10px] font-bold tracking-wide uppercase bg-[#f0eee5] text-[#5a5648] rounded-md">{server.transport}</span>
+                            <div className={`w-2 h-2 rounded-full ${server.enabled ? 'bg-green-500' : 'bg-gray-300'}`} title={server.enabled ? 'Enabled' : 'Disabled'} />
+                          </div>
+                          <div className="text-[12.5px] text-[#8a8579] truncate font-mono">
+                            {server.transport === 'http' ? server.url : `${server.command} ${(server.args || []).join(' ')}`}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 flex-shrink-0">
+                          <button onClick={() => handleTest(server.id)} className="px-3 py-1.5 text-[12px] font-medium text-[#5a5648] bg-[#f8f7f3] hover:bg-[#f0eee5] rounded-lg transition-colors border border-[#e3dfd1]">Test</button>
+                          <button onClick={() => handleToggle(server.id, server.enabled)} className={`px-3 py-1.5 text-[12px] font-medium rounded-lg transition-colors border ${server.enabled ? 'text-amber-700 bg-amber-50 hover:bg-amber-100 border-amber-200' : 'text-green-700 bg-green-50 hover:bg-green-100 border-green-200'}`}>
+                            {server.enabled ? 'Disable' : 'Enable'}
+                          </button>
+                          <button onClick={() => handleDelete(server.id)} className="p-1.5 text-red-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors" title="Delete Server">
+                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
+                          </button>
+                        </div>
+                      </div>
+                      
+                      {testResults[server.id] && (
+                        <div className={`mt-2 p-3 text-[12px] rounded-lg border flex items-start gap-2 ${testResults[server.id].error === "Testing..." ? 'bg-blue-50 border-blue-100 text-blue-700' : testResults[server.id].reachable ? 'bg-green-50 border-green-100 text-green-700' : 'bg-red-50 border-red-100 text-red-700'}`}>
+                          {testResults[server.id].error === "Testing..." ? (
+                            <svg className="w-4 h-4 animate-spin flex-shrink-0" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+                          ) : testResults[server.id].reachable ? (
+                            <svg className="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" /></svg>
+                          ) : (
+                            <svg className="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
+                          )}
+                          <span className="break-all font-mono">
+                            {testResults[server.id].error === "Testing..." ? "Testing connection..." : testResults[server.id].reachable ? "Connection successful! Tools loaded." : testResults[server.id].error || "Failed to connect"}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -781,15 +1113,22 @@ export default function Home() {
   const [sessionId, setSessionId] = useState(() => crypto.randomUUID());
   const [file, setFile] = useState<File | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [showMCPSettings, setShowMCPSettings] = useState(false);
   const [loading, setLoading] = useState(false);
   const [recording, setRecording] = useState(false);
+  const [voiceConnecting, setVoiceConnecting] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [isDragging, setIsDragging] = useState(false);
   const dragCounter = useRef(0);
 
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const audioChunks = useRef<Blob[]>([]);
-  const streamRef = useRef<MediaStream | null>(null);
+  // ── Realtime voice pipeline refs (WS + AudioWorklet + PCM playback) ──
+  const voiceWsRef = useRef<WebSocket | null>(null);
+  const voiceAudioContextRef = useRef<AudioContext | null>(null);
+  const voiceWorkletNodeRef = useRef<AudioWorkletNode | null>(null);
+  const voiceMicStreamRef = useRef<MediaStream | null>(null);
+  // const voicePlayerRef = useRef<PCMPlayer | null>(null);
+  const voiceAiMessageIdRef = useRef<string | null>(null);
+
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -817,6 +1156,14 @@ export default function Home() {
     return () => {
       objectURLsRef.current.forEach((url) => URL.revokeObjectURL(url));
     };
+  }, []);
+
+  // Clean up any live voice session if the component unmounts mid-call
+  useEffect(() => {
+    return () => {
+      stopVoiceSession();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleDragEnter = useCallback((e: React.DragEvent) => {
@@ -877,6 +1224,7 @@ export default function Home() {
   };
 
   const newChat = () => {
+    stopVoiceSession();
     objectURLsRef.current.forEach((url) => URL.revokeObjectURL(url));
     objectURLsRef.current = [];
     setSessionId(crypto.randomUUID());
@@ -886,67 +1234,240 @@ export default function Home() {
     setTimeout(() => inputRef.current?.focus(), 100);
   };
 
-  const startRecording = async () => {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    streamRef.current = stream;
-    const mediaRecorder = new MediaRecorder(stream);
-    mediaRecorderRef.current = mediaRecorder;
-    audioChunks.current = [];
+  // ── Handle a single JSON event coming from /ws/voice ──────────
+  const handleVoiceServerMessage = useCallback((msg: any) => {
+    switch (msg.type) {
+      case "user_transcript": {
+        // Live transcript for what the user just said, plus a fresh
+        // empty AI bubble that llm_token events will stream into.
+        const aiId = generateId();
+        voiceAiMessageIdRef.current = aiId;
+        setMessages((prev) => [
+          ...prev,
+          { role: "user", content: `🎤 ${msg.text}`, id: generateId() },
+          { role: "ai", content: "", id: aiId },
+        ]);
+        break;
+      }
+      case "llm_token": {
+        const targetId = voiceAiMessageIdRef.current;
+        if (!targetId) break;
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === targetId ? { ...m, content: m.content + msg.text } : m,
+          ),
+        );
+        break;
+      }
+      case "tts_chunk_end":
+        // Marks a sentence's audio as fully sent — nothing to render.
+        break;
+      case "agent_done":
+        voiceAiMessageIdRef.current = null;
+        break;
+      case "error":
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: "ai",
+            content: `⚠️ ${msg.message || "Voice pipeline error."}`,
+            id: generateId(),
+          },
+        ]);
+        voiceAiMessageIdRef.current = null;
+        break;
+      default:
+        break;
+    }
+  }, []);
 
-    mediaRecorder.ondataavailable = (e) => audioChunks.current.push(e.data);
-    mediaRecorder.onstop = () => {
-      sendVoice();
-      stream.getTracks().forEach((t) => t.stop());
+  const restartMicrophone = async () => {
+    const ws = voiceWsRef.current;
+    if (!ws) return;
+
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+      },
+    });
+
+    voiceMicStreamRef.current = stream;
+
+    const audioContext = voiceAudioContextRef.current!;
+    await audioContext.resume();
+
+    const source = audioContext.createMediaStreamSource(stream);
+
+    const workletNode = new AudioWorkletNode(audioContext, "pcm-processor");
+
+    voiceWorkletNodeRef.current = workletNode;
+
+    workletNode.port.onmessage = (e: MessageEvent<ArrayBuffer>) => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(e.data);
+      }
     };
 
-    mediaRecorder.start();
+    source.connect(workletNode);
+
     setRecording(true);
-
-    setTimeout(() => {
-      if (mediaRecorder.state === "recording") {
-        mediaRecorder.stop();
-        setRecording(false);
-      }
-    }, 10000);
   };
+  // ── Start a realtime voice session over /ws/voice ─────────────
+  const startVoiceSession = async () => {
+    if (voiceConnecting) return;
 
-  const stopRecording = () => {
-    mediaRecorderRef.current?.stop();
-    setRecording(false);
-    streamRef.current?.getTracks().forEach((t) => t.stop());
-  };
+    // WebSocket already exists -> just restart the microphone
+    if (
+      voiceWsRef.current &&
+      voiceWsRef.current.readyState === WebSocket.OPEN
+    ) {
+      await restartMicrophone();
+      return;
+    }
 
-  const sendVoice = async () => {
-    const blob = new Blob(audioChunks.current, { type: "audio/webm" });
-    const voiceFile = new File([blob], "voice.webm");
-    const formData = new FormData();
-    formData.append("file", voiceFile);
-    setLoading(true);
+    setVoiceConnecting(true);
 
     try {
-      const res = await axios.post(`${API}/voice`, formData);
-      setMessages((prev) => [
-        ...prev,
-        { role: "user", content: `🎤 ${res.data.user_text}`, id: generateId() },
-        {
-          role: "ai",
-          content: res.data.response,
-          audio: res.data.audio_url,
-          id: generateId(),
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
         },
-      ]);
-    } catch {
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "ai",
-          content: "⚠️ Voice processing failed. Please try again.",
-          id: generateId(),
-        },
-      ]);
-    } finally {
-      setLoading(false);
+      });
+      voiceMicStreamRef.current = stream;
+
+      const AudioContextCtor =
+        window.AudioContext || (window as any).webkitAudioContext;
+      const audioContext: AudioContext = new AudioContextCtor();
+      voiceAudioContextRef.current = audioContext;
+
+      const workletBlob = new Blob([PCM_WORKLET_CODE], {
+        type: "application/javascript",
+      });
+      const workletURL = URL.createObjectURL(workletBlob);
+      await audioContext.audioWorklet.addModule(workletURL);
+      URL.revokeObjectURL(workletURL);
+
+      // voicePlayerRef.current = new PCMPlayer(audioContext, 16000);
+
+      const params = new URLSearchParams({
+        session_id: sessionId,
+        thread_id: "default",
+      });
+      // if (file) {
+      //   // no-op placeholder: file_id is only known after /upload finishes,
+      //   // so voice calls made right after attaching a file won't include
+      //   // it unless you've already uploaded it in this session.
+      // }
+      const ws = new WebSocket(`${WS_API}/ws/voice?${params.toString()}`);
+      ws.binaryType = "arraybuffer";
+      voiceWsRef.current = ws;
+
+      ws.onopen = () => {
+        console.log("WS OPEN");
+        const source = audioContext.createMediaStreamSource(stream);
+        const workletNode = new AudioWorkletNode(audioContext, "pcm-processor");
+        voiceWorkletNodeRef.current = workletNode;
+
+        workletNode.port.onmessage = (e: MessageEvent<ArrayBuffer>) => {
+          console.log("Sending PCM", e.data.byteLength);
+
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(e.data);
+          }
+        };
+
+        source.connect(workletNode);
+        setVoiceConnecting(false);
+        setRecording(true);
+      };
+
+      ws.onmessage = (event) => {
+        if (typeof event.data === "string") {
+          try {
+            const msg = JSON.parse(event.data);
+            handleVoiceServerMessage(msg);
+          } catch {
+            // ignore malformed control frames
+          }
+        }
+        //  else if (event.data instanceof ArrayBuffer) {
+        //   // voicePlayerRef.current?.playChunk(event.data);
+        // }
+      };
+
+      ws.onerror = () => {
+        console.error("WebSocket Error");
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: "ai",
+            content: "⚠️ Voice connection error. Please try again.",
+            id: generateId(),
+          },
+        ]);
+        stopVoiceSession();
+      };
+
+      ws.onclose = (e) => {
+        console.log("WS CLOSED", e.code, e.reason);
+
+        destroyVoiceSession();
+      };
+    } catch (err) {
+      console.error("Voice session failed to start:", err);
+      alert("Microphone access is required for voice input.");
+      cleanupVoiceResources();
+      setVoiceConnecting(false);
     }
+  };
+
+  // Release mic/audio resources without necessarily closing the socket
+  // (used both from stopVoiceSession and from ws.onclose).
+  const cleanupVoiceResources = () => {
+    voiceWorkletNodeRef.current?.port.close();
+    voiceWorkletNodeRef.current?.disconnect();
+    voiceWorkletNodeRef.current = null;
+
+    voiceMicStreamRef.current?.getTracks().forEach((t) => t.stop());
+    voiceMicStreamRef.current = null;
+
+    // voicePlayerRef.current = null;
+
+    if (voiceAudioContextRef.current) {
+      voiceAudioContextRef.current.close().catch(() => {});
+      voiceAudioContextRef.current = null;
+    }
+
+    voiceWsRef.current = null;
+  };
+
+  const destroyVoiceSession = () => {
+    const ws = voiceWsRef.current;
+
+    cleanupVoiceResources();
+
+    if (ws && ws.readyState !== WebSocket.CLOSED) {
+      ws.close();
+    }
+
+    setRecording(false);
+    setVoiceConnecting(false);
+  };
+  // ── Stop the realtime voice session ────────────────────────────
+  const stopVoiceSession = () => {
+    // Stop microphone only
+    voiceWorkletNodeRef.current?.disconnect();
+    voiceWorkletNodeRef.current?.port.close();
+    voiceWorkletNodeRef.current = null;
+
+    voiceMicStreamRef.current?.getTracks().forEach((track) => track.stop());
+    voiceMicStreamRef.current = null;
+
+    setRecording(false);
   };
 
   const sendMessage = useCallback(
@@ -994,15 +1515,42 @@ export default function Home() {
           await axios.post(`${API}/upload`, fd);
         }
 
-        const res = await axios.post(`${API}/chat`, {
-          message: text || "Summarize document",
-          session_id: sessionId,
-        });
-
+        // Add an empty AI message bubble that we fill in as chunks arrive
+        const aiMessageId = generateId();
         setMessages((prev) => [
           ...prev,
-          { role: "ai", content: res.data.response, id: generateId() },
+          { role: "ai", content: "", id: aiMessageId },
         ]);
+        setLoading(false); // swap "thinking" bubble for the live-typing one
+
+        const res = await fetch(`${API}/chat/stream`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            message: text || "Summarize document",
+            session_id: sessionId,
+          }),
+        });
+
+        if (!res.body) throw new Error("No response body");
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+
+          const chunkText = decoder.decode(value, { stream: true });
+
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === aiMessageId
+                ? { ...m, content: m.content + chunkText }
+                : m,
+            ),
+          );
+        }
       } catch {
         setMessages((prev) => [
           ...prev,
@@ -1038,9 +1586,7 @@ export default function Home() {
   const buildShareText = () => {
     if (messages.length === 0) return "";
     return messages
-      .map(
-        (m) => `${m.role === "user" ? "You" : "AI Chat Helper"}: ${m.content}`,
-      )
+      .map((m) => `${m.role === "user" ? "You" : "Aroma AI"}: ${m.content}`)
       .join("\n\n");
   };
 
@@ -1084,17 +1630,14 @@ export default function Home() {
 
         ::-webkit-scrollbar { width: 5px; }
         ::-webkit-scrollbar-track { background: transparent; }
-        ::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.35); border-radius: 99px; }
-        ::-webkit-scrollbar-thumb:hover { background: rgba(148,163,184,0.55); }
+        ::-webkit-scrollbar-thumb { background: rgba(168,162,148,0.35); border-radius: 99px; }
+        ::-webkit-scrollbar-thumb:hover { background: rgba(168,162,148,0.55); }
 
         :focus-visible {
-          outline: 2px solid rgba(251,146,60,0.5);
+          outline: 2px solid rgba(204,120,92,0.5);
           outline-offset: 2px;
           border-radius: 6px;
         }
-        /* The chat input bar already shows focus via its own border color change
-           (.focus-within:border-orange-300 on the wrapper). Suppress the browser's
-           native focus ring on the text field itself so it doesn't double up. */
         .chat-input-field:focus,
         .chat-input-field:focus-visible {
           outline: none;
@@ -1104,7 +1647,6 @@ export default function Home() {
           outline: none;
         }
 
-        /* Search input: a single, clean focus/hover state — no extra glow/scale layering */
         .search-input {
           transition: background-color 150ms ease, border-color 150ms ease;
         }
@@ -1113,17 +1655,18 @@ export default function Home() {
         }
         .search-input:focus-within {
           background-color: #ffffff;
-          border-color: #fdba74;
+          border-color: #e0c5a3;
         }
       `}</style>
 
       <div
-        className="relative flex h-screen bg-[#f6f6f8] text-slate-800 overflow-hidden"
+        className="relative flex h-screen bg-[#f5f4ee] text-[#3d3929] overflow-hidden"
         onDragEnter={handleDragEnter}
         onDragLeave={handleDragLeave}
         onDragOver={handleDragOver}
         onDrop={handleDrop}
       >
+        {showMCPSettings && <MCPSettingsModal onClose={() => setShowMCPSettings(false)} />}
         {isDragging && <DragOverlay />}
 
         {sidebarOpen && (
@@ -1135,15 +1678,15 @@ export default function Home() {
 
         {/* ── Left nav ── */}
         <aside
-          className={`fixed lg:static inset-y-0 left-0 z-40 w-[230px] bg-[#f1f1f4] border-r border-slate-200
+          className={`fixed lg:static inset-y-0 left-0 z-40 w-[230px] bg-[#efece1] border-r border-[#e3dfd1]
             flex flex-col transition-transform duration-300 ease-in-out
             ${sidebarOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"}`}
         >
           <div className="flex items-center gap-2.5 px-4 pt-5 pb-4">
-            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-orange-400 to-rose-500 flex items-center justify-center shadow-sm">
+            <div className="w-8 h-8 rounded-xl bg-[#cc785c] flex items-center justify-center shadow-sm">
               <span className="text-[13px] font-black text-white">A</span>
             </div>
-            <span className="font-semibold text-slate-800 text-[15px] tracking-tight">
+            <span className="font-semibold text-[#262420] text-[15px] tracking-tight">
               Aroma AI
             </span>
           </div>
@@ -1223,6 +1766,25 @@ export default function Home() {
               }
             />
             <NavItem
+              label="MCP Servers"
+              onClick={() => setShowMCPSettings(true)}
+              icon={
+                <svg
+                  className="w-4 h-4"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={1.8}
+                    d="M5 12h14M12 5l7 7-7 7"
+                  />
+                </svg>
+              }
+            />
+            <NavItem
               label="Settings"
               icon={
                 <svg
@@ -1266,8 +1828,8 @@ export default function Home() {
             />
           </nav>
 
-          <div className="px-4 py-3 border-t border-slate-200">
-            <button className="flex items-center gap-2 text-[12.5px] text-slate-400 hover:text-slate-700 transition-colors">
+          <div className="px-4 py-3 border-t border-[#e3dfd1]">
+            <button className="flex items-center gap-2 text-[12.5px] text-[#a8a294] hover:text-[#3d3929] transition-colors">
               <svg
                 className="w-4 h-4"
                 fill="none"
@@ -1292,10 +1854,10 @@ export default function Home() {
           className="relative z-10 flex-1 flex flex-col min-w-0"
         >
           {/* Header */}
-          <header className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-200 bg-white flex-shrink-0">
+          <header className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-[#e3dfd1] bg-white flex-shrink-0">
             <div className="flex items-center gap-3 min-w-0">
               <button
-                className="lg:hidden p-1.5 rounded-lg hover:bg-slate-100 text-slate-400 hover:text-slate-700 transition-colors"
+                className="lg:hidden p-1.5 rounded-lg hover:bg-[#f0eee5] text-[#a8a294] hover:text-[#3d3929] transition-colors"
                 onClick={() => setSidebarOpen(true)}
               >
                 <svg
@@ -1312,17 +1874,16 @@ export default function Home() {
                   />
                 </svg>
               </button>
-              <h1 className="text-[15px] font-semibold text-slate-800 truncate">
+              <h1 className="text-[15px] font-semibold text-[#262420] truncate">
                 {sessions.find((s) => s.id === sessionId)?.title ||
                   "AI Chat Helper"}
               </h1>
             </div>
 
             <div className="flex items-center gap-2.5 flex-1 max-w-md">
-              {/* Search — single clean hover/focus state defined in .search-input, no layered effects */}
-              <div className="search-input relative flex-1 hidden sm:flex items-center bg-slate-100 border border-transparent rounded-xl px-3 py-2">
+              <div className="search-input relative flex-1 hidden sm:flex items-center bg-[#f0eee5] border border-transparent rounded-xl px-3 py-2">
                 <svg
-                  className="w-3.5 h-3.5 text-slate-400 flex-shrink-0"
+                  className="w-3.5 h-3.5 text-[#a8a294] flex-shrink-0"
                   fill="none"
                   stroke="currentColor"
                   viewBox="0 0 24 24"
@@ -1339,7 +1900,7 @@ export default function Home() {
                   placeholder="Search…"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  className="search-field w-full bg-transparent outline-none text-[12.5px] text-slate-700 placeholder:text-slate-400 ml-2"
+                  className="search-field w-full bg-transparent outline-none text-[12.5px] text-[#3d3929] placeholder:text-[#a8a294] ml-2"
                 />
               </div>
             </div>
@@ -1348,7 +1909,7 @@ export default function Home() {
               <button
                 onClick={() => fileInputRef.current?.click()}
                 title="Upload file"
-                className="w-9 h-9 flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors duration-150"
+                className="w-9 h-9 flex items-center justify-center rounded-xl text-[#a8a294] hover:text-[#3d3929] hover:bg-[#f0eee5] transition-colors duration-150"
               >
                 <svg
                   className="w-4 h-4"
@@ -1365,7 +1926,7 @@ export default function Home() {
                 </svg>
               </button>
               <ShareButton getShareText={buildShareText} />
-              <button className="w-9 h-9 flex items-center justify-center rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors duration-150">
+              <button className="w-9 h-9 flex items-center justify-center rounded-xl text-[#a8a294] hover:text-[#3d3929] hover:bg-[#f0eee5] transition-colors duration-150">
                 <svg
                   className="w-4 h-4"
                   fill="none"
@@ -1382,7 +1943,7 @@ export default function Home() {
               </button>
               <button
                 onClick={newChat}
-                className="hidden md:flex items-center gap-1.5 ml-1 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[12.5px] font-medium transition-colors duration-150"
+                className="hidden md:flex items-center gap-1.5 ml-1 px-3 py-2 rounded-xl bg-[#cc785c] hover:bg-[#b86a4f] text-white text-[12.5px] font-medium transition-colors duration-150"
               >
                 <svg
                   className="w-3.5 h-3.5"
@@ -1426,7 +1987,7 @@ export default function Home() {
               </div>
 
               {/* ── Input area ── */}
-              <div className="px-4 pb-4 pt-2.5 bg-white border-t border-slate-200 flex-shrink-0">
+              <div className="px-4 pb-4 pt-2.5 bg-white border-t border-[#e3dfd1] flex-shrink-0">
                 <div className="max-w-[680px] mx-auto">
                   {file && (
                     <div className="mb-2">
@@ -1442,14 +2003,14 @@ export default function Home() {
                   )}
 
                   <div
-                    className={`flex items-center gap-1.5 bg-slate-50 border rounded-2xl px-2.5 py-2
+                    className={`flex items-center gap-1.5 bg-[#f5f4ee] border rounded-2xl px-2.5 py-2
                       transition-colors duration-150
                       ${
                         recording
-                          ? "border-rose-300"
+                          ? "border-[#e0a99c]"
                           : isDragging
-                            ? "border-orange-300"
-                            : "border-slate-200 focus-within:border-orange-300"
+                            ? "border-[#e0c5a3]"
+                            : "border-[#e3dfd1] focus-within:border-[#e0c5a3]"
                       }`}
                   >
                     <input
@@ -1462,7 +2023,7 @@ export default function Home() {
                     <button
                       onClick={() => fileInputRef.current?.click()}
                       title="Attach file"
-                      className="flex-shrink-0 p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 transition-colors"
+                      className="flex-shrink-0 p-1.5 rounded-lg text-[#a8a294] hover:text-[#3d3929] hover:bg-[#e8e4d9]/60 transition-colors"
                     >
                       <svg
                         className="w-4 h-4"
@@ -1483,15 +2044,21 @@ export default function Home() {
                       {recording ? (
                         <div className="flex items-center h-9">
                           <RecordingIndicator />
-                          <span className="text-[12px] text-rose-500 ml-1">
-                            Recording…
+                          <span className="text-[12px] text-[#c2554a] ml-1">
+                            Listening…
+                          </span>
+                        </div>
+                      ) : voiceConnecting ? (
+                        <div className="flex items-center h-9">
+                          <span className="text-[12px] text-[#a8a294] ml-1">
+                            Connecting…
                           </span>
                         </div>
                       ) : (
                         <input
                           ref={inputRef}
-                          className="chat-input-field w-full bg-transparent outline-none text-[13.5px] text-slate-800
-                            placeholder:text-slate-400 py-1.5 leading-relaxed"
+                          className="chat-input-field w-full bg-transparent outline-none text-[13.5px] text-[#3d3929]
+                            placeholder:text-[#a8a294] py-1.5 leading-relaxed"
                           value={input}
                           onChange={(e) => setInput(e.target.value)}
                           placeholder="Start typing"
@@ -1507,10 +2074,12 @@ export default function Home() {
                     </div>
 
                     <button
-                      onClick={recording ? stopRecording : startRecording}
-                      title={recording ? "Stop recording" : "Voice input"}
+                      onClick={recording ? stopVoiceSession : startVoiceSession}
+                      disabled={voiceConnecting}
+                      title={recording ? "Stop voice session" : "Voice input"}
                       className={`flex-shrink-0 p-1.5 rounded-lg transition-colors duration-150
-                        ${recording ? "text-rose-500 bg-rose-50" : "text-slate-400 hover:text-slate-700 hover:bg-slate-200/60"}`}
+                        ${recording ? "text-[#c2554a] bg-[#fbeae8]" : "text-[#a8a294] hover:text-[#3d3929] hover:bg-[#e8e4d9]/60"}
+                        ${voiceConnecting ? "opacity-60 cursor-wait" : ""}`}
                     >
                       <svg
                         className="w-4 h-4"
@@ -1533,8 +2102,8 @@ export default function Home() {
                       className={`flex-shrink-0 p-2 rounded-xl transition-colors duration-150
                         ${
                           (!input.trim() && !file) || loading
-                            ? "bg-slate-200 text-slate-400 cursor-not-allowed"
-                            : "bg-gradient-to-br from-orange-400 to-rose-500 text-white"
+                            ? "bg-[#e8e4d9] text-[#c9c4b5] cursor-not-allowed"
+                            : "bg-[#cc785c] hover:bg-[#b86a4f] text-white"
                         }`}
                     >
                       {loading ? (
@@ -1575,7 +2144,7 @@ export default function Home() {
                     </button>
                   </div>
 
-                  <p className="text-center text-[10px] text-slate-400 mt-2">
+                  <p className="text-center text-[10px] text-[#a8a294] mt-2">
                     Aroma AI can make mistakes. Verify important information.
                   </p>
                 </div>
@@ -1583,12 +2152,12 @@ export default function Home() {
             </div>
 
             {/* ── History panel ── */}
-            <aside className="hidden xl:flex w-[270px] border-l border-slate-200 bg-white flex-col flex-shrink-0">
+            <aside className="hidden xl:flex w-[270px] border-l border-[#e3dfd1] bg-white flex-col flex-shrink-0">
               <div className="flex items-center justify-between px-4 pt-4 pb-3">
-                <h3 className="text-[13px] font-semibold text-slate-800">
+                <h3 className="text-[13px] font-semibold text-[#262420]">
                   History
                 </h3>
-                <span className="text-[11px] text-slate-400">
+                <span className="text-[11px] text-[#a8a294]">
                   {filteredSessions.length}/50
                 </span>
               </div>
@@ -1602,17 +2171,17 @@ export default function Home() {
                   />
                 ))}
                 {filteredSessions.length === 0 && (
-                  <div className="text-center py-10 text-slate-400 text-[12px]">
+                  <div className="text-center py-10 text-[#a8a294] text-[12px]">
                     {searchQuery
                       ? "No matching conversations"
                       : "No conversations yet"}
                   </div>
                 )}
               </div>
-              <div className="p-3 border-t border-slate-200">
+              <div className="p-3 border-t border-[#e3dfd1]">
                 <button
                   onClick={newChat}
-                  className="w-full flex items-center justify-center gap-1.5 text-[12.5px] font-medium text-slate-500 hover:text-slate-800 px-3 py-2 rounded-xl hover:bg-slate-100 transition-colors"
+                  className="w-full flex items-center justify-center gap-1.5 text-[12.5px] font-medium text-[#8a8579] hover:text-[#3d3929] px-3 py-2 rounded-xl hover:bg-[#f0eee5] transition-colors"
                 >
                   <svg
                     className="w-3.5 h-3.5"

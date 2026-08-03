@@ -1,5 +1,9 @@
-from fastapi import FastAPI, UploadFile, File, Form, Depends
+import asyncio
+import json
+from fastapi import FastAPI, UploadFile, File, Form, Depends, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from starlette.websockets import WebSocketState
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from typing import Optional
@@ -7,13 +11,24 @@ from sqlalchemy.orm import Session
 import fitz
 import os
 import uuid
-import requests
-import ffmpeg
 import hashlib
-# ✅ FIXED IMPORT (OLD SDK COMPATIBLE)
-from deepgram import DeepgramClient
 
-from Agent.agent import chat
+# ✅ Deepgram — realtime STT + streaming TTS
+# NOTE: this code targets the deepgram-sdk 3.x API surface (asynclive / asyncwebsocket,
+# LiveTranscriptionEvents). The SDK has broken its API across major versions
+# (v3 -> v4 -> v7), so before running: `pip show deepgram-sdk` and, if you're not on a
+# 3.x release, either `pip install "deepgram-sdk==3.11.0"` or adapt the event/method
+# names below to match your installed version's docs.
+from deepgram import (
+    DeepgramClient,
+    DeepgramClientOptions,
+    LiveTranscriptionEvents,
+    # SpeakWebSocketEvents,
+    LiveOptions,
+    # SpeakWSOptions,
+)
+
+from Agent.agent import chat_stream
 from db import SessionLocal
 from crud.session import create_session, get_sessions
 from crud.message import create_message, get_messages
@@ -21,12 +36,12 @@ from langchain_core.documents import Document
 from langchain_openai import OpenAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import (
-    PyPDFLoader, TextLoader, Docx2txtLoader
+     TextLoader, Docx2txtLoader
 )
 
 from qdrant_client import QdrantClient
 from langchain_qdrant import QdrantVectorStore
-from qdrant_client.models import VectorParams, Distance,Filter, FieldCondition, MatchValue
+from qdrant_client.models import VectorParams, Distance, Filter, FieldCondition, MatchValue
 GAP_THRESHOLD_PT = 1.5
 
 # ===========================
@@ -42,7 +57,13 @@ def get_db():
 
 app = FastAPI()
 
-# 🔊 serve audio files
+# ===========================
+# MCP Router
+# ===========================
+from mcp_client.router import mcp_router
+app.include_router(mcp_router)
+
+# 🔊 serve audio files (kept for any static playback needs elsewhere)
 os.makedirs("audio", exist_ok=True)
 app.mount("/audio", StaticFiles(directory="audio"), name="audio")
 
@@ -66,7 +87,7 @@ class ChatRequest(BaseModel):
     message: str
     session_id: str
     file_id: Optional[str] = None
-
+    thread_id: str = "default"
 
 # ===========================
 # Qdrant Setup
@@ -85,6 +106,19 @@ def startup():
                 distance=Distance.COSINE,
             ),
         )
+
+def calculate_file_hash(file_path: str) -> str:
+    """
+    Calculate SHA-256 hash of a file.
+    Used to detect duplicate uploads.
+    """
+    sha256 = hashlib.sha256()
+
+    with open(file_path, "rb") as f:
+        while chunk := f.read(8192):
+            sha256.update(chunk)
+
+    return sha256.hexdigest()
 
 @app.get("/")
 def home():
@@ -168,30 +202,26 @@ def load_document(file_location: str, ext: str):
         return None
  
  
-# ===========================
-#  DUPLICATE UPLOAD DETECTION
-#
-#  Hash the raw file bytes (content-based, not filename-based — so a
-#  renamed copy of the same PDF is still recognized as a duplicate).
-#  Before chunking/embedding, check Qdrant for any existing chunk with
-#  the same file_hash. If found, skip processing entirely and just
-#  return the existing file_id — silently, with no indication to the
-#  user that this was a duplicate. The response shape is identical
-#  either way, so the frontend can't tell the difference.
-# ===========================
-def compute_file_hash(file_bytes: bytes) -> str:
-    """SHA-256 hash of the raw file contents."""
-    return hashlib.sha256(file_bytes).hexdigest()
- 
- 
-def find_existing_file_id(file_hash: str) -> str | None:
-    """
-    Look up Qdrant for any previously-stored chunk with this exact
-    file_hash. Returns the existing file_id if found, else None.
-    """
-    client = qdrant_client  # already initialized elsewhere in the app
- 
-    results, _ = client.scroll(
+@app.post("/upload")
+async def upload(file: UploadFile = File(...), session_id: str = Form(...)):
+    ext = os.path.splitext(file.filename)[1].lower()
+
+    file_id = str(uuid.uuid4())
+    file_location = f"temp_{file_id}{ext}"
+
+    # Save uploaded file
+    with open(file_location, "wb") as f:
+        f.write(await file.read())
+
+    # ----------------------------------------------------
+    # Calculate SHA-256 hash
+    # ----------------------------------------------------
+    file_hash = calculate_file_hash(file_location)
+
+    # ----------------------------------------------------
+    # Check whether this file already exists
+    # ----------------------------------------------------
+    existing, _ = qdrant_client.scroll(
         collection_name="docs",
         scroll_filter=Filter(
             must=[
@@ -203,86 +233,67 @@ def find_existing_file_id(file_hash: str) -> str | None:
         ),
         limit=1,
         with_payload=True,
-        with_vectors=False,
     )
- 
-    if results:
-        payload = results[0].payload or {}
-        # langchain-qdrant nests user metadata under "metadata"
-        metadata = payload.get("metadata", payload)
-        return metadata.get("file_id")
- 
-    return None
- 
- 
-@app.post("/upload")
-async def upload(file: UploadFile = File(...), session_id: str = Form(...)):
-    ext = os.path.splitext(file.filename)[1].lower()
-    file_bytes = await file.read()
- 
-    # 1. Hash the raw content and check if we've already stored this
-    #    exact file before. If so, skip extraction/chunking/embedding
-    #    entirely and silently reuse the existing file_id — no error,
-    #    no special message, response shape identical to a fresh upload.
-    file_hash = compute_file_hash(file_bytes)
-    existing_file_id = find_existing_file_id(file_hash)
-    if existing_file_id:
-        return {"file_id": existing_file_id}
- 
-    # 2. Not a duplicate — process normally.
-    file_id = str(uuid.uuid4())
-    file_location = f"temp_{file_id}{ext}"
- 
-    with open(file_location, "wb") as f:
-        f.write(file_bytes)
- 
+
+    if existing:
+        existing_file_id = existing[0].payload["metadata"]["file_id"]
+
+        os.remove(file_location)
+
+        return {
+            "message": "This file has already been uploaded.",
+            "file_id": existing_file_id,
+            "duplicate": True,
+        }
+
+    # ----------------------------------------------------
+    # Load document
+    # ----------------------------------------------------
     docs = load_document(file_location, ext)
- 
+
     if docs is None:
         os.remove(file_location)
         return {"error": "Unsupported file"}
- 
+
+    # ----------------------------------------------------
+    # Split document
+    # ----------------------------------------------------
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=1000,
         chunk_overlap=100,
     )
+
     chunks = splitter.split_documents(docs)
- 
-    embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
- 
+
+    # ----------------------------------------------------
+    # Add metadata
+    # ----------------------------------------------------
     for chunk in chunks:
         chunk.metadata["file_id"] = file_id
         chunk.metadata["session_id"] = session_id
         chunk.metadata["file_hash"] = file_hash
- 
+
+    # ----------------------------------------------------
+    # Embeddings
+    # ----------------------------------------------------
+    embeddings = OpenAIEmbeddings(
+        model="text-embedding-3-small"
+    )
+
     vectorstore = QdrantVectorStore(
         client=qdrant_client,
         collection_name="docs",
         embedding=embeddings,
     )
- 
+
     vectorstore.add_documents(chunks)
+
     os.remove(file_location)
- 
-    return {"file_id": file_id}
- 
 
-# ===========================
-# Chat API
-# ===========================
-@app.post("/chat")
-def chat_api(req: ChatRequest, db: Session = Depends(get_db)):
-    user_id = "demo_user"
-
-    create_session(db, req.session_id, user_id)
-    create_message(db, req.session_id, user_id, "user", req.message)
-
-    response = chat(req.message, req.session_id, req.file_id)
-
-    create_message(db, req.session_id, user_id, "ai", response)
-
-    return {"response": response}
-
+    return {
+        "file_id": file_id,
+        "duplicate": False,
+    }
 
 # ===========================
 # Sessions API
@@ -299,106 +310,296 @@ def messages(session_id: str, db: Session = Depends(get_db)):
 
 
 # ===========================
-# 🎤 SPEECH TO TEXT (FIXED)
+# 🎙️ REALTIME VOICE PIPELINE
+#
+#   Browser (WebRTC mic) --WS(binary linear16 PCM)--> FastAPI
+#     -> Deepgram Live STT (streaming)
+#     -> LangGraph agent (chat_stream) — memory / RAG / tools live inside it
+#     -> Deepgram streaming TTS
+#     -> FastAPI --WS(binary linear16 PCM)--> Browser audio player
+#
+# The browser must send raw 16-bit PCM, mono, 16kHz frames as binary WS
+# messages (use an AudioWorklet to downsample/convert from the mic —
+# raw webm/opus blobs won't work here since Deepgram's live socket
+# expects a continuous raw/encoded stream you declare up front, not
+# self-contained container files per chunk).
 # ===========================
-def speech_to_text(audio_path: str):
+
+DEEPGRAM_API_KEY = os.getenv("DEEPGRAM_API_KEY")
+_dg_config = DeepgramClientOptions(options={"keepalive": "true"})
+deepgram = DeepgramClient(DEEPGRAM_API_KEY, _dg_config)
+
+async def safe_send_json(ws, data):
     try:
-        api_key = os.getenv("DEEPGRAM_API_KEY")
+        if ws.client_state == WebSocketState.CONNECTED:
+            await ws.send_json(data)
+    except Exception:
+        pass
 
-        wav_path = audio_path.replace(".webm", ".wav")
 
-        # Convert webm → wav
-        (
-            ffmpeg.input(audio_path)
-            .output(wav_path, format="wav", acodec="pcm_s16le", ac=1, ar="16000")
-            .run(overwrite_output=True, quiet=True)
-        )
-
-        with open(wav_path, "rb") as audio:
-            res = requests.post(
-                "https://api.deepgram.com/v1/listen",
-                headers={
-                    "Authorization": f"Token {api_key}",
-                    "Content-Type": "audio/wav"
-                },
-                params={
-                    "model": "nova-2",
-                    "smart_format": "true"
-                },
-                data=audio
-            )
-
-        data = res.json()
-
-        transcript = (
-            data.get("results", {})
-            .get("channels", [{}])[0]
-            .get("alternatives", [{}])[0]
-            .get("transcript", "")
-        )
-
-        os.remove(wav_path)
-
-        return transcript
-
-    except Exception as e:
-        print("❌ STT:", str(e))
-        return ""
-
-# ===========================
-# 🔊 TEXT TO SPEECH
-# ===========================
-def text_to_speech(text: str):
+async def safe_send_bytes(ws, data):
     try:
-        res = requests.post(
-            "https://api.deepgram.com/v1/speak?model=aura-asteria-en",
-            headers={
-                "Authorization": f"Token {os.getenv('DEEPGRAM_API_KEY')}",
-                "Content-Type": "application/json"
-            },
-            json={"text": text}
-        )
+        if ws.client_state == WebSocketState.CONNECTED:
+            await ws.send_bytes(data)
+    except Exception:
+        pass
+@app.websocket("/ws/voice")
+async def voice_ws(websocket: WebSocket):
+    await websocket.accept()
 
-        file = f"audio/{uuid.uuid4()}.mp3"
-        with open(file, "wb") as f:
-            f.write(res.content)
+    session_id = websocket.query_params.get("session_id") or str(uuid.uuid4())
+    thread_id = websocket.query_params.get("thread_id", "default")
+    file_id = websocket.query_params.get("file_id")
+    user_id = "demo_user"
 
-        return f"/{file}"
-
-    except Exception as e:
-        print("❌ TTS:", e)
-        return None
-
-
-# ===========================
-# 🎤 VOICE API
-# ===========================
-@app.post("/voice")
-async def voice(file: UploadFile = File(...)):
-    input_file = f"temp_{uuid.uuid4()}.webm"
-
+    setup_db = SessionLocal()
     try:
-        with open(input_file, "wb") as f:
-            f.write(await file.read())
-
-        text = speech_to_text(input_file)
-
-        if not text:
-            return {"error": "No speech detected"}
-
-        response = chat(text, "voice_session")
-
-        audio = text_to_speech(response)
-
-        return {
-            "user_text": text,
-            "response": response,
-            "audio_url": audio
-        }
-
+        create_session(setup_db, session_id, user_id)
     except Exception as e:
-        return {"error": str(e)}
-
+        print("DB pre-save error:", e)
     finally:
-        if os.path.exists(input_file):
-            os.remove(input_file)
+        setup_db.close()
+
+    # tts_audio_queue: asyncio.Queue = asyncio.Queue()
+    turn_in_progress = False  # prevents overlapping agent turns from one speaker
+
+    # -----------------------------------------------------
+    # 1. Deepgram Live STT connection (one per browser connection)
+    # -----------------------------------------------------
+    dg_connection = deepgram.listen.asynclive.v("1")
+
+    async def on_transcript(self, result, **kwargs):
+        nonlocal turn_in_progress
+        try:
+            alt = result.channel.alternatives[0]
+            transcript = alt.transcript
+            if not transcript:
+                return
+            # Only act on a finalized end-of-utterance, and don't stack turns
+            if result.is_final and getattr(result, "speech_final", True) and not turn_in_progress:
+                turn_in_progress = True
+                asyncio.create_task(handle_user_utterance(transcript))
+        except Exception as e:
+            print("STT transcript parse error:", e)
+
+    async def on_stt_error(self, error, **kwargs):
+        print("Deepgram STT error:", error)
+
+    dg_connection.on(LiveTranscriptionEvents.Transcript, on_transcript)
+    dg_connection.on(LiveTranscriptionEvents.Error, on_stt_error)
+
+    stt_options = LiveOptions(
+        model="nova-2",
+        language="en-US",
+        encoding="linear16",
+        sample_rate=16000,
+        channels=1,
+        interim_results=True,
+        smart_format=True,
+        endpointing=300,
+        vad_events=True,
+    )
+
+    stt_started = await dg_connection.start(stt_options)
+    if not stt_started:
+        await websocket.close(code=1011, reason="Could not start Deepgram STT")
+        return
+
+    # # -----------------------------------------------------
+    # # 2. Deepgram streaming TTS connection
+    # # -----------------------------------------------------
+    # speak_connection = deepgram.speak.asyncwebsocket.v("1")
+
+    # async def on_tts_audio(self, data, **kwargs):
+    #     await tts_audio_queue.put(data)
+
+    # async def on_tts_flushed(self, **kwargs):
+    #     # Marks "this sentence's audio is fully sent" for the writer task
+    #     await tts_audio_queue.put(None)
+
+    # async def on_tts_error(self, error, **kwargs):
+    #     print("Deepgram TTS error:", error)
+
+    # speak_connection.on(SpeakWebSocketEvents.AudioData, on_tts_audio)
+    # speak_connection.on(SpeakWebSocketEvents.Flushed, on_tts_flushed)
+    # speak_connection.on(SpeakWebSocketEvents.Error, on_tts_error)
+
+    # tts_options = SpeakWSOptions(
+    #     model="aura-asteria-en",
+    #     encoding="linear16",
+    #     sample_rate=16000,
+    # )
+    # await speak_connection.start(tts_options)
+
+    # -----------------------------------------------------
+    # 3. Writer task — forwards finished TTS audio to the browser
+    # -----------------------------------------------------
+    # async def audio_writer():
+    #     while True:
+    #         chunk = await tts_audio_queue.get()
+
+    #         if websocket.client_state != WebSocketState.CONNECTED:
+    #             break
+
+    #         try:
+    #             if chunk is None:
+    #                 await safe_send_json(websocket, {"type": "tts_chunk_end"})
+    #             else:
+    #                 await safe_send_bytes(websocket, chunk)
+    #         except Exception:
+    #             break
+
+    # writer_task = asyncio.create_task(audio_writer())
+
+    # -----------------------------------------------------
+    # 4. One full turn: transcript -> LangGraph agent -> streaming TTS
+    # -----------------------------------------------------
+    async def handle_user_utterance(transcript: str):
+        nonlocal turn_in_progress
+        turn_db = SessionLocal()
+        try:
+            if websocket.client_state == WebSocketState.CONNECTED:
+                await safe_send_json(websocket, {
+                    "type": "user_transcript",
+                    "text": transcript
+                })
+
+            try:
+                create_message(turn_db, session_id, user_id, "user", transcript)
+            except Exception as e:
+                print("DB user-msg save error:", e)
+
+            full_reply = ""
+            sentence_buffer = ""
+
+            # chat_stream must be a sync generator yielding text tokens —
+            # run it in a thread so it doesn't block the event loop.
+            def _run_agent():
+                for tok in chat_stream(transcript, session_id, file_id):
+                    yield tok
+
+            loop = asyncio.get_event_loop()
+            gen = _run_agent()
+
+            def _next_token():
+                try:
+                    return next(gen)
+                except StopIteration:
+                    return None
+
+            while True:
+                token = await loop.run_in_executor(None, _next_token)
+                if token is None:
+                    break
+
+                full_reply += token
+                sentence_buffer += token
+                
+                if websocket.client_state == WebSocketState.CONNECTED:
+                    await safe_send_json(websocket, {"type": "llm_token", "text": token})
+
+            #     # Flush to TTS at sentence boundaries so audio starts
+            #     # before the whole reply has finished generating.
+            #     if sentence_buffer.rstrip().endswith((".", "!", "?", "\n")):
+            #         text_to_speak = sentence_buffer.strip()
+            #         if text_to_speak:
+            #             await safe_send_json(speak_connection, text_to_speak)
+            #             await safe_send_bytes(speak_connection, b"")
+            #         sentence_buffer = ""
+
+            # if sentence_buffer.strip():
+            #     await safe_send_json(speak_connection, sentence_buffer.strip())
+            #     await safe_send_bytes(speak_connection, b"")
+
+            try:
+                create_message(turn_db, session_id, user_id, "ai", full_reply)
+            except Exception as e:
+                print("DB ai-msg save error:", e)
+
+            if websocket.client_state == WebSocketState.CONNECTED:
+                await safe_send_json(websocket, {"type": "agent_done", "text": full_reply})
+
+        except Exception as e:
+            print("Voice turn error:", e)
+            try:
+                await safe_send_json(websocket, {"type": "error", "message": str(e)})
+            except Exception:
+                pass
+        finally:
+            turn_db.close()
+            turn_in_progress = False
+
+    # -----------------------------------------------------
+    # 5. Receive loop — raw mic audio in, forwarded to Deepgram STT
+    # -----------------------------------------------------
+    try:
+        while True:
+            message = await websocket.receive()
+
+            if message.get("type") == "websocket.disconnect":
+                break
+
+    # Audio chunks
+            if message.get("bytes") is not None:
+              await dg_connection.send(message["bytes"])
+              continue
+
+    # Control messages
+            if message.get("text") is not None:
+              try:
+                 control = json.loads(message["text"])
+              except json.JSONDecodeError:
+               continue
+
+            if control.get("type") == "end_of_audio":
+               print("User stopped speaking")
+            continue
+
+            if control.get("type") == "close":
+                break
+    except WebSocketDisconnect:
+        pass
+    finally:
+        # writer_task.cancel()
+
+        # try:
+        #  await writer_task
+        # except asyncio.CancelledError:
+        #  pass
+        try:
+            await dg_connection.finish()
+        except Exception:
+            pass
+        # try:
+        #     await speak_connection.finish()
+        # except Exception:
+            # pass
+
+
+@app.post("/chat/stream")
+async def chat_stream_api(req: ChatRequest):
+    user_id = "demo_user"
+
+    def event_generator():
+        # Own DB session — must not rely on Depends(get_db) here,
+        # since that closes before the generator finishes streaming.
+        db = SessionLocal()
+        try:
+            create_session(db, req.session_id, user_id)
+            create_message(db, req.session_id, user_id, "user", req.message)
+        except Exception as e:
+            print("DB pre-save error:", e)
+
+        full_reply = ""
+        try:
+            for piece in chat_stream(req.message, req.session_id, req.file_id):
+                full_reply += piece
+                yield piece
+        finally:
+            try:
+                create_message(db, req.session_id, user_id, "ai", full_reply)
+            except Exception as e:
+                print("DB post-save error:", e)
+            db.close()
+
+    return StreamingResponse(event_generator(), media_type="text/plain")
