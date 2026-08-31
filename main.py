@@ -1,17 +1,16 @@
 import asyncio
 import json
+import logging
 from fastapi import FastAPI, UploadFile, File, Form, Depends, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from starlette.websockets import WebSocketState
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from typing import Optional
+from typing import Optional, List
 from sqlalchemy.orm import Session
-import fitz
 import os
 import uuid
-import hashlib
 
 # ✅ Deepgram — realtime STT + streaming TTS
 # NOTE: this code targets the deepgram-sdk 3.x API surface (asynclive / asyncwebsocket,
@@ -32,17 +31,63 @@ from Agent.agent import chat_stream
 from db import SessionLocal
 from crud.session import create_session, get_sessions
 from crud.message import create_message, get_messages
-from langchain_core.documents import Document
-from langchain_openai import OpenAIEmbeddings
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.document_loaders import (
-     TextLoader, Docx2txtLoader
-)
-
 from qdrant_client import QdrantClient
-from langchain_qdrant import QdrantVectorStore
-from qdrant_client.models import VectorParams, Distance, Filter, FieldCondition, MatchValue
-GAP_THRESHOLD_PT = 1.5
+from qdrant_client.models import VectorParams, Distance
+
+# RAG services & RabbitMQ producer
+from rag_services import calculate_file_hash, check_duplicate
+from rag_rabbitmq.producer import publish_pdf_job, close as close_rabbitmq
+from crud.document import (
+    create_document,
+    update_document_status,
+    get_document,
+    get_documents_by_session,
+)
+from models.document import DocumentStatus
+import jwt
+from datetime import datetime, timedelta, timezone
+from fastapi import HTTPException, Security, status
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from crud.user import create_user, get_user_by_email, verify_password
+
+logger = logging.getLogger(__name__)
+
+JWT_SECRET = os.getenv("JWT_SECRET", "aroma-deepmind-super-secret-key-2026")
+JWT_ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7  # 1 week
+
+security = HTTPBearer()
+
+def create_access_token(data: dict) -> str:
+    to_encode = data.copy()
+    expire = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+def get_current_user_id(credentials: HTTPAuthorizationCredentials = Security(security)) -> str:
+    token = credentials.credentials
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        user_id: str = payload.get("sub")
+        if user_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid authentication token",
+            )
+        return user_id
+    except jwt.PyJWTError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials",
+        )
+
+class AuthRequest(BaseModel):
+    email: str
+    password: str
+
+# Ensure uploads directory exists
+UPLOADS_DIR = "uploads"
+os.makedirs(UPLOADS_DIR, exist_ok=True)
 
 # ===========================
 # DB Dependency
@@ -98,7 +143,7 @@ qdrant_client = QdrantClient(url="http://localhost:6333")
 def startup():
     try:
         qdrant_client.get_collection("docs")
-    except:
+    except Exception:
         qdrant_client.create_collection(
             collection_name="docs",
             vectors_config=VectorParams(
@@ -107,204 +152,220 @@ def startup():
             ),
         )
 
-def calculate_file_hash(file_path: str) -> str:
-    """
-    Calculate SHA-256 hash of a file.
-    Used to detect duplicate uploads.
-    """
-    sha256 = hashlib.sha256()
-
-    with open(file_path, "rb") as f:
-        while chunk := f.read(8192):
-            sha256.update(chunk)
-
-    return sha256.hexdigest()
-
 @app.get("/")
 def home():
     return {
         "message": "Backend is running!",
         "docs": "/docs"
     }
-# ===========================
-# Upload API
-# ===========================
-def _reconstruct_line(spans: list[tuple[float, float, str]]) -> str:
-    """
-    spans: list of (x0, x1, text) for one visual line, sorted by x0.
-    Inserts a space wherever the horizontal gap between spans exceeds
-    GAP_THRESHOLD_PT — purely based on geometry, no word lists, no
-    domain knowledge. Works identically for names, URLs, code, numbers,
-    or anything else.
-    """
-    if not spans:
-        return ""
-    out = spans[0][2]
-    prev_x1 = spans[0][1]
-    for x0, x1, text in spans[1:]:
-        gap = x0 - prev_x1
-        if gap > GAP_THRESHOLD_PT and not out.endswith(" ") and not text.startswith(" "):
-            out += " "
-        out += text
-        prev_x1 = x1
-    return out
- 
- 
-def extract_pdf_text_layout_aware(file_path: str) -> list[Document]:
-    """
-    Extract text from a PDF using span-level layout data so visually
-    separate text (different columns, icon-prefixed rows, adjacent
-    links with no embedded space) gets a space between it, even when
-    the PDF itself never included a space character there. Returns one
-    LangChain Document per page.
-    """
-    docs = []
-    pdf = fitz.open(file_path)
- 
-    for page_num, page in enumerate(pdf):
-        raw = page.get_text("dict")
-        lines_text = []
- 
-        for block in raw.get("blocks", []):
-            for line in block.get("lines", []):
-                spans = []
-                for span in line.get("spans", []):
-                    text = span.get("text", "")
-                    if not text:
-                        continue
-                    x0, y0, x1, y1 = span["bbox"]
-                    spans.append((x0, x1, text))
-                spans.sort(key=lambda s: s[0])  # left to right
-                if spans:
-                    lines_text.append(_reconstruct_line(spans))
- 
-        page_text = "\n".join(lines_text)
-        docs.append(
-            Document(
-                page_content=page_text,
-                metadata={"source": file_path, "page": page_num},
-            )
+
+
+@app.post("/auth/signup")
+def signup(req: AuthRequest, db: Session = Depends(get_db)):
+    if get_user_by_email(db, req.email):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Email already registered",
         )
- 
-    pdf.close()
-    return docs
- 
- 
-def load_document(file_location: str, ext: str):
-    """Load a document with the best available extraction for its type."""
-    if ext == ".pdf":
-        return extract_pdf_text_layout_aware(file_location)
-    elif ext == ".txt":
-        return TextLoader(file_location).load()
-    elif ext == ".docx":
-        return Docx2txtLoader(file_location).load()
-    else:
-        return None
- 
- 
+    user = create_user(db, req.email, req.password)
+    token = create_access_token({"sub": user.id, "email": user.email})
+    return {"token": token, "email": user.email, "user_id": user.id}
+
+
+@app.post("/auth/signin")
+def signin(req: AuthRequest, db: Session = Depends(get_db)):
+    user = get_user_by_email(db, req.email)
+    if not user or not verify_password(req.password, user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password",
+        )
+    token = create_access_token({"sub": user.id, "email": user.email})
+    return {"token": token, "email": user.email, "user_id": user.id}
+
+
+# ===========================
+# Upload API (async via RabbitMQ)
+# ===========================
 @app.post("/upload")
-async def upload(file: UploadFile = File(...), session_id: str = Form(...)):
-    ext = os.path.splitext(file.filename)[1].lower()
+async def upload(
+    files: List[UploadFile] = File(...),
+    session_id: str = Form(...),
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """
+    Upload one or more documents for RAG ingestion.
 
-    file_id = str(uuid.uuid4())
-    file_location = f"temp_{file_id}{ext}"
+    Files are saved to disk, metadata is stored in the DB,
+    and one RabbitMQ job is published per file. The actual
+    PDF processing (extract → chunk → embed → Qdrant) happens
+    asynchronously in the worker.
+    """
+    # Verify session ownership or create it
+    from models.session import Session as DbSession
+    existing_sess = db.query(DbSession).filter(DbSession.id == session_id).first()
+    if existing_sess:
+        if existing_sess.user_id != user_id:
+            raise HTTPException(status_code=403, detail="Access denied to session")
+    else:
+        create_session(db, session_id, user_id)
 
-    # Save uploaded file
-    with open(file_location, "wb") as f:
-        f.write(await file.read())
+    results = []
 
-    # ----------------------------------------------------
-    # Calculate SHA-256 hash
-    # ----------------------------------------------------
-    file_hash = calculate_file_hash(file_location)
+    for file in files:
+        ext = os.path.splitext(file.filename)[1].lower()
 
-    # ----------------------------------------------------
-    # Check whether this file already exists
-    # ----------------------------------------------------
-    existing, _ = qdrant_client.scroll(
-        collection_name="docs",
-        scroll_filter=Filter(
-            must=[
-                FieldCondition(
-                    key="metadata.file_hash",
-                    match=MatchValue(value=file_hash),
-                )
-            ]
-        ),
-        limit=1,
-        with_payload=True,
-    )
+        # Validate file type early
+        if ext not in (".pdf", ".txt", ".docx"):
+            results.append({
+                "filename": file.filename,
+                "error": f"Unsupported file type: {ext}",
+            })
+            continue
 
-    if existing:
-        existing_file_id = existing[0].payload["metadata"]["file_id"]
+        file_id = str(uuid.uuid4())
+        file_location = os.path.join(UPLOADS_DIR, f"{file_id}{ext}")
 
-        os.remove(file_location)
+        # Save uploaded file to persistent storage
+        with open(file_location, "wb") as f:
+            f.write(await file.read())
 
-        return {
-            "message": "This file has already been uploaded.",
-            "file_id": existing_file_id,
-            "duplicate": True,
-        }
+        # Check for duplicates via file hash
+        file_hash = calculate_file_hash(file_location)
+        existing_file_id = check_duplicate(qdrant_client, file_hash, session_id)
 
-    # ----------------------------------------------------
-    # Load document
-    # ----------------------------------------------------
-    docs = load_document(file_location, ext)
+        if existing_file_id:
+            os.remove(file_location)
+            results.append({
+                "filename": file.filename,
+                "file_id": existing_file_id,
+                "duplicate": True,
+                "status": "ALREADY_EXISTS",
+            })
+            continue
 
-    if docs is None:
-        os.remove(file_location)
-        return {"error": "Unsupported file"}
+        # Create document record in DB
+        create_document(
+            db=db,
+            file_id=file_id,
+            filename=file.filename,
+            file_path=file_location,
+            file_hash=file_hash,
+            session_id=session_id,
+        )
 
-    # ----------------------------------------------------
-    # Split document
-    # ----------------------------------------------------
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=1000,
-        chunk_overlap=100,
-    )
+        # Publish RabbitMQ job
+        try:
+            await publish_pdf_job(
+                file_id=file_id,
+                file_path=file_location,
+                filename=file.filename,
+                session_id=session_id,
+            )
+            update_document_status(db, file_id, DocumentStatus.QUEUED)
+            logger.info("Queued: file_id=%s, filename=%s", file_id, file.filename)
+        except Exception as e:
+            logger.error("Failed to queue %s: %s", file.filename, e)
+            update_document_status(
+                db, file_id, DocumentStatus.FAILED,
+                error_message=f"Failed to queue: {e}",
+            )
 
-    chunks = splitter.split_documents(docs)
+        results.append({
+            "filename": file.filename,
+            "file_id": file_id,
+            "duplicate": False,
+            "status": "QUEUED",
+        })
 
-    # ----------------------------------------------------
-    # Add metadata
-    # ----------------------------------------------------
-    for chunk in chunks:
-        chunk.metadata["file_id"] = file_id
-        chunk.metadata["session_id"] = session_id
-        chunk.metadata["file_hash"] = file_hash
+    return {"files": results}
 
-    # ----------------------------------------------------
-    # Embeddings
-    # ----------------------------------------------------
-    embeddings = OpenAIEmbeddings(
-        model="text-embedding-3-small"
-    )
 
-    vectorstore = QdrantVectorStore(
-        client=qdrant_client,
-        collection_name="docs",
-        embedding=embeddings,
-    )
+# ===========================
+# Document Status API
+# ===========================
+@app.get("/upload/status/{file_id}")
+def document_status(
+    file_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """Get the processing status of a single document."""
+    doc = get_document(db, file_id)
+    if not doc:
+        return {"error": "Document not found"}
 
-    vectorstore.add_documents(chunks)
-
-    os.remove(file_location)
+    # Verify session ownership
+    from models.session import Session as DbSession
+    sess = db.query(DbSession).filter(DbSession.id == doc.session_id).first()
+    if not sess or sess.user_id != user_id:
+        raise HTTPException(status_code=403, detail="Access denied")
 
     return {
-        "file_id": file_id,
-        "duplicate": False,
+        "file_id": doc.id,
+        "filename": doc.filename,
+        "status": doc.status,
+        "error_message": doc.error_message,
+        "chunk_count": doc.chunk_count,
+        "created_at": str(doc.created_at) if doc.created_at else None,
+        "updated_at": str(doc.updated_at) if doc.updated_at else None,
     }
+
+
+@app.get("/upload/status/session/{session_id}")
+def session_documents_status(
+    session_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """Get the processing status of all documents in a session."""
+    from models.session import Session as DbSession
+    sess = db.query(DbSession).filter(DbSession.id == session_id).first()
+    if not sess or sess.user_id != user_id:
+        raise HTTPException(status_code=403, detail="Access denied")
+
+    docs = get_documents_by_session(db, session_id)
+    return {
+        "session_id": session_id,
+        "documents": [
+            {
+                "file_id": doc.id,
+                "filename": doc.filename,
+                "status": doc.status,
+                "error_message": doc.error_message,
+                "chunk_count": doc.chunk_count,
+                "created_at": str(doc.created_at) if doc.created_at else None,
+            }
+            for doc in docs
+        ],
+    }
+
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    """Close RabbitMQ connection on app shutdown."""
+    await close_rabbitmq()
 
 # ===========================
 # Sessions API
 # ===========================
 @app.get("/sessions")
-def sessions(db: Session = Depends(get_db)):
-    return get_sessions(db, "demo_user")
+def sessions(user_id: str = Depends(get_current_user_id), db: Session = Depends(get_db)):
+    return get_sessions(db, user_id)
 
 
 @app.get("/messages/{session_id}")
-def messages(session_id: str, db: Session = Depends(get_db)):
+def messages(
+    session_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    from models.session import Session as DbSession
+    sess = db.query(DbSession).filter(DbSession.id == session_id).first()
+    if not sess or sess.user_id != user_id:
+        raise HTTPException(status_code=403, detail="Access denied")
+
     msgs = get_messages(db, session_id)
     return [{"role": m.role, "content": m.content} for m in msgs]
 
@@ -345,16 +406,41 @@ async def safe_send_bytes(ws, data):
         pass
 @app.websocket("/ws/voice")
 async def voice_ws(websocket: WebSocket):
-    await websocket.accept()
-
+    # Retrieve query params first
+    token = websocket.query_params.get("token")
     session_id = websocket.query_params.get("session_id") or str(uuid.uuid4())
     thread_id = websocket.query_params.get("thread_id", "default")
     file_id = websocket.query_params.get("file_id")
-    user_id = "demo_user"
+
+    if not token:
+        await websocket.accept()
+        await websocket.close(code=1008, reason="Missing authentication token")
+        return
+
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        user_id = payload.get("sub")
+        if not user_id:
+            await websocket.accept()
+            await websocket.close(code=1008, reason="Invalid token")
+            return
+    except jwt.PyJWTError:
+        await websocket.accept()
+        await websocket.close(code=1008, reason="Invalid token")
+        return
+
+    await websocket.accept()
 
     setup_db = SessionLocal()
     try:
-        create_session(setup_db, session_id, user_id)
+        from models.session import Session as DbSession
+        existing_sess = setup_db.query(DbSession).filter(DbSession.id == session_id).first()
+        if existing_sess:
+            if existing_sess.user_id != user_id:
+                await websocket.close(code=1008, reason="Access denied to session")
+                return
+        else:
+            create_session(setup_db, session_id, user_id)
     except Exception as e:
         print("DB pre-save error:", e)
     finally:
@@ -475,7 +561,7 @@ async def voice_ws(websocket: WebSocket):
             # chat_stream must be a sync generator yielding text tokens —
             # run it in a thread so it doesn't block the event loop.
             def _run_agent():
-                for tok in chat_stream(transcript, session_id, file_id):
+                for tok in chat_stream(transcript, session_id, file_id, user_id=user_id):
                     yield tok
 
             loop = asyncio.get_event_loop()
@@ -491,6 +577,11 @@ async def voice_ws(websocket: WebSocket):
                 token = await loop.run_in_executor(None, _next_token)
                 if token is None:
                     break
+
+                if token.startswith("[STATUS:") and token.endswith("]"):
+                    if websocket.client_state == WebSocketState.CONNECTED:
+                        await safe_send_json(websocket, {"type": "llm_token", "text": token})
+                    continue
 
                 full_reply += token
                 sentence_buffer += token
@@ -577,8 +668,19 @@ async def voice_ws(websocket: WebSocket):
 
 
 @app.post("/chat/stream")
-async def chat_stream_api(req: ChatRequest):
-    user_id = "demo_user"
+async def chat_stream_api(
+    req: ChatRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    # Verify session ownership first if it exists
+    db_verify = SessionLocal()
+    try:
+        from models.session import Session as DbSession
+        existing_sess = db_verify.query(DbSession).filter(DbSession.id == req.session_id).first()
+        if existing_sess and existing_sess.user_id != user_id:
+            raise HTTPException(status_code=403, detail="Access denied to session")
+    finally:
+        db_verify.close()
 
     def event_generator():
         # Own DB session — must not rely on Depends(get_db) here,
@@ -592,7 +694,10 @@ async def chat_stream_api(req: ChatRequest):
 
         full_reply = ""
         try:
-            for piece in chat_stream(req.message, req.session_id, req.file_id):
+            for piece in chat_stream(req.message, req.session_id, req.file_id, user_id=user_id):
+                if piece.startswith("[STATUS:") and piece.endswith("]"):
+                    yield piece
+                    continue
                 full_reply += piece
                 yield piece
         finally:

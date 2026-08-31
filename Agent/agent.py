@@ -14,6 +14,7 @@ from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage, BaseMessage
 from langchain_qdrant import QdrantVectorStore
 from qdrant_client import QdrantClient
+from qdrant_client.models import Filter, FieldCondition, MatchValue
 from langgraph.graph import StateGraph, END
 from langgraph.prebuilt import create_react_agent
 from redis_client import get_chat_history, save_chat_history
@@ -216,7 +217,7 @@ def route_after_router(state: ChatState) -> str:
     If docs are involved, ALWAYS go read them first — we need rag_context
     before we can know whether a URL inside the doc needs scraping.
     """
-    if state["has_docs"] or state["session_id"]:
+    if state["has_docs"]:
         return "rag_node"
 
     if state["has_urls"]:
@@ -273,11 +274,20 @@ def rag_node(state: ChatState) -> dict:
             embedding=OpenAIEmbeddings(model="text-embedding-3-small"),
         )
 
-        filter_condition = (
-            {"must": [{"key": "metadata.file_id",   "match": {"value": state["file_id"]}}]}
-            if state.get("file_id")
-            else
-            {"must": [{"key": "metadata.session_id", "match": {"value": state["session_id"]}}]}
+        filter_condition = Filter(
+            must=[
+                FieldCondition(
+                    key="metadata.file_id",
+                    match=MatchValue(value=state["file_id"]),
+                )
+            ]
+        ) if state.get("file_id") else Filter(
+            must=[
+                FieldCondition(
+                    key="metadata.session_id",
+                    match=MatchValue(value=state["session_id"]),
+                )
+            ]
         )
 
         retriever = vectorstore.as_retriever(
@@ -597,25 +607,50 @@ _context_graph = build_context_graph()
 # ===========================
 #  PUBLIC STREAMING API
 # ===========================
-def chat_stream(user_msg: str, session_id: str, file_id: str = None):
+def chat_stream(user_msg: str, session_id: str, file_id: str = None, user_id: str = "demo_user"):
     """
     Generator yielding response text chunks as they're generated.
     Runs the same router/rag/scrape/search logic as chat(), then
     streams the final LLM call token-by-token instead of blocking.
     """
     try:
-        state = _context_graph.invoke({
+        yield "[STATUS: Analyzing query...]"
+        
+        state = {
             "user_msg":       user_msg,
             "session_id":     session_id,
             "file_id":        file_id,
-            "user_id":        "demo_user",
+            "user_id":        user_id,
             "has_urls":       False,
             "needs_search":   False,
             "has_docs":       False,
             "rag_context":    "",
             "search_context": "",
             "reply":          "",
-        })
+        }
+
+        # Stream updates from the context graph node-by-node
+        for event in _context_graph.stream(state, stream_mode="updates"):
+            node_name = list(event.keys())[0]
+            state.update(event[node_name])
+            
+            # Predict status message for the next step based on the node that just completed
+            if node_name == "router_node":
+                if state["has_docs"]:
+                    yield "[STATUS: Retrieving document chunks...]"
+                elif state["has_urls"]:
+                    yield "[STATUS: Fetching web page links...]"
+                elif state["needs_search"]:
+                    yield "[STATUS: Searching the web...]"
+            elif node_name == "rag_node":
+                urls_in_msg = extract_urls(state["user_msg"])
+                urls_in_doc = extract_urls(state.get("rag_context", ""))
+                if state["has_urls"] or urls_in_msg or urls_in_doc:
+                    yield "[STATUS: Fetching links found in document...]"
+                elif state["needs_search"]:
+                    yield "[STATUS: Searching the web...]"
+
+        yield "[STATUS: Synthesizing answer...]"
 
         messages, history = _build_messages(state)
 
@@ -682,13 +717,13 @@ def chat_stream(user_msg: str, session_id: str, file_id: str = None):
         print("GRAPH STREAM ERROR:", e)
         yield "⚠️ AI service unavailable"
 # ===========================
-def chat(user_msg: str, session_id: str, file_id: str = None) -> str:
+def chat(user_msg: str, session_id: str, file_id: str = None, user_id: str = "demo_user") -> str:
     try:
         result = _graph.invoke({
             "user_msg":       user_msg,
             "session_id":     session_id,
             "file_id":        file_id,
-            "user_id":        "demo_user",
+            "user_id":        user_id,
             "has_urls":       False,
             "needs_search":   False,
             "has_docs":       False,

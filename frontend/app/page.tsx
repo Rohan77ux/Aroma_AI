@@ -4,6 +4,7 @@ import { useState, useRef, useEffect, useCallback } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import axios from "axios";
+import AuthScreen from "./auth";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 import { oneLight } from "react-syntax-highlighter/dist/esm/styles/prism";
 
@@ -13,7 +14,8 @@ type Message = {
   audio?: string;
   id: string;
   thinking?: boolean;
-  attachedFile?: { name: string; size: number; type: string; url?: string };
+  attachedFiles?: Array<{ name: string; size: number; type: string; url?: string }>;
+  status?: string;
 };
 
 type Session = {
@@ -299,7 +301,7 @@ function ShareButton({ getShareText }: { getShareText: () => string }) {
 }
 
 // ── Animated thinking bubble ───────────────────────────────────
-function ThinkingBubble() {
+function ThinkingBubble({ status }: { status?: string | null }) {
   return (
     <div className="flex items-start gap-3">
       <div className="flex-shrink-0 w-8 h-8 rounded-full bg-[#cc785c] flex items-center justify-center shadow-sm">
@@ -308,7 +310,7 @@ function ThinkingBubble() {
       <div className="bg-white border border-[#e8e4d9] rounded-2xl rounded-tl-sm px-5 py-3.5 shadow-sm">
         <div className="flex items-center gap-1.5">
           <span className="text-[10.5px] text-[#a8a294] font-medium tracking-[0.18em] uppercase mr-2">
-            Thinking
+            {status || "Thinking"}
           </span>
           {[0, 1, 2].map((i) => (
             <span
@@ -409,7 +411,7 @@ function HistoryItem({
 function FileAttachmentBubble({
   attachedFile,
 }: {
-  attachedFile: Message["attachedFile"];
+  attachedFile: NonNullable<Message["attachedFiles"]>[number];
 }) {
   if (!attachedFile) return null;
 
@@ -635,9 +637,10 @@ function ChatMessage({
   if (isUser) {
     return (
       <div>
-        {msg.attachedFile && (
-          <FileAttachmentBubble attachedFile={msg.attachedFile} />
-        )}
+        {msg.attachedFiles &&
+          msg.attachedFiles.map((f, i) => (
+            <FileAttachmentBubble key={i} attachedFile={f} />
+          ))}
         {msg.content && (
           <div className="flex justify-end">
             <div className="max-w-[72%] bg-[#3d3929] text-white px-4 py-3 rounded-2xl rounded-tr-sm text-sm leading-relaxed">
@@ -656,41 +659,58 @@ function ChatMessage({
       </div>
       <div className="flex-1 min-w-0">
         <div className="bg-white border border-[#e8e4d9] rounded-2xl rounded-tl-sm px-5 py-4 shadow-sm">
-          <div
-            className="prose prose-sm max-w-none leading-relaxed
-              prose-p:text-[#3d3929] prose-p:leading-relaxed
-              prose-headings:text-[#262420] prose-headings:font-semibold
-              prose-code:bg-[#f5ecdf] prose-code:text-[#b35f3f] prose-code:px-1.5 prose-code:py-0.5 prose-code:rounded prose-code:text-xs prose-code:before:content-[''] prose-code:after:content-['']
-              prose-a:text-[#b35f3f] prose-a:no-underline hover:prose-a:underline
-              prose-strong:text-[#262420] prose-li:text-[#3d3929]
-              prose-ul:space-y-1 prose-ol:space-y-1
-              prose-blockquote:border-l-[#cc785c] prose-blockquote:text-[#8a8579]"
-          >
-            <ReactMarkdown
-              remarkPlugins={[remarkGfm]}
-              components={{
-                code({ className, children, ...props }: any) {
-                  const isBlock =
-                    /language-(\w+)/.test(className || "") ||
-                    String(children).includes("\n");
-                  if (isBlock)
-                    return (
-                      <CodeBlock className={className}>{children}</CodeBlock>
-                    );
-                  return (
-                    <code className={className} {...props}>
-                      {children}
-                    </code>
-                  );
-                },
-                pre({ children }: any) {
-                  return <>{children}</>;
-                },
-              }}
+          {msg.content ? (
+            <div
+              className="prose prose-sm max-w-none leading-relaxed
+                prose-p:text-[#3d3929] prose-p:leading-relaxed
+                prose-headings:text-[#262420] prose-headings:font-semibold
+                prose-code:bg-[#f5ecdf] prose-code:text-[#b35f3f] prose-code:px-1.5 prose-code:py-0.5 prose-code:rounded prose-code:text-xs prose-code:before:content-[''] prose-code:after:content-['']
+                prose-a:text-[#b35f3f] prose-a:no-underline hover:prose-a:underline
+                prose-strong:text-[#262420] prose-li:text-[#3d3929]
+                prose-ul:space-y-1 prose-ol:space-y-1
+                prose-blockquote:border-l-[#cc785c] prose-blockquote:text-[#8a8579]"
             >
-              {msg.content}
-            </ReactMarkdown>
-          </div>
+              <ReactMarkdown
+                remarkPlugins={[remarkGfm]}
+                components={{
+                  code({ className, children, ...props }: any) {
+                    const isBlock =
+                      /language-(\w+)/.test(className || "") ||
+                      String(children).includes("\n");
+                    if (isBlock)
+                      return (
+                        <CodeBlock className={className}>{children}</CodeBlock>
+                      );
+                    return (
+                      <code className={className} {...props}>
+                        {children}
+                      </code>
+                    );
+                  },
+                  pre({ children }: any) {
+                    return <>{children}</>;
+                  },
+                }}
+              >
+                {msg.content}
+              </ReactMarkdown>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 py-1">
+              <span className="text-[10.5px] text-[#a8a294] font-medium tracking-[0.18em] uppercase mr-2 animate-pulse">
+                {msg.status || "Thinking"}
+              </span>
+              {[0, 1, 2].map((i) => (
+                <span
+                  key={i}
+                  className="w-1.5 h-1.5 rounded-full bg-[#cc785c]"
+                  style={{
+                    animation: `dot-pulse 1.4s ease-in-out ${i * 0.2}s infinite`,
+                  }}
+                />
+              ))}
+            </div>
+          )}
         </div>
         {msg.audio && (
           <div className="mt-2 ml-1">
@@ -1111,10 +1131,41 @@ export default function Home() {
   const [messages, setMessages] = useState<Message[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [sessionId, setSessionId] = useState(() => crypto.randomUUID());
-  const [file, setFile] = useState<File | null>(null);
+  const [files, setFiles] = useState<File[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showMCPSettings, setShowMCPSettings] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [processingStatus, setProcessingStatus] = useState<string | null>(null);
+  const [token, setToken] = useState<string | null>(null);
+  const [email, setEmail] = useState<string | null>(null);
+
+  useEffect(() => {
+    const savedToken = localStorage.getItem("aroma_token");
+    const savedEmail = localStorage.getItem("aroma_email");
+    if (savedToken && savedEmail) {
+      setToken(savedToken);
+      setEmail(savedEmail);
+      axios.defaults.headers.common["Authorization"] = `Bearer ${savedToken}`;
+    }
+  }, []);
+
+  const handleAuthSuccess = (newToken: string, newEmail: string) => {
+    localStorage.setItem("aroma_token", newToken);
+    localStorage.setItem("aroma_email", newEmail);
+    axios.defaults.headers.common["Authorization"] = `Bearer ${newToken}`;
+    setToken(newToken);
+    setEmail(newEmail);
+  };
+
+  const handleLogout = () => {
+    localStorage.removeItem("aroma_token");
+    localStorage.removeItem("aroma_email");
+    delete axios.defaults.headers.common["Authorization"];
+    setToken(null);
+    setEmail(null);
+    setMessages([]);
+    setSessions([]);
+  };
   const [recording, setRecording] = useState(false);
   const [voiceConnecting, setVoiceConnecting] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -1141,6 +1192,7 @@ export default function Home() {
   }, [messages, loading]);
 
   useEffect(() => {
+    if (!token) return;
     axios.get(`${API}/sessions`).then((res) => {
       if (Array.isArray(res.data)) {
         const sorted = res.data.sort(
@@ -1150,7 +1202,7 @@ export default function Home() {
         setSessions(sorted);
       }
     });
-  }, []);
+  }, [token]);
 
   useEffect(() => {
     return () => {
@@ -1192,8 +1244,8 @@ export default function Home() {
     setIsDragging(false);
     dragCounter.current = 0;
 
-    const dropped = e.dataTransfer.files[0];
-    if (!dropped) return;
+    const dropped = Array.from(e.dataTransfer.files);
+    if (dropped.length === 0) return;
 
     const allowed = [
       "application/pdf",
@@ -1202,8 +1254,10 @@ export default function Home() {
       "image/gif",
       "image/webp",
     ];
-    if (allowed.includes(dropped.type)) {
-      setFile(dropped);
+    
+    const validFiles = dropped.filter((f) => allowed.includes(f.type));
+    if (validFiles.length > 0) {
+      setFiles((prev) => [...prev, ...validFiles]);
       inputRef.current?.focus();
     } else {
       alert("Only PDF and image files are supported.");
@@ -1229,7 +1283,7 @@ export default function Home() {
     objectURLsRef.current = [];
     setSessionId(crypto.randomUUID());
     setMessages([]);
-    setFile(null);
+    setFiles([]);
     setSidebarOpen(false);
     setTimeout(() => inputRef.current?.focus(), 100);
   };
@@ -1245,16 +1299,32 @@ export default function Home() {
         setMessages((prev) => [
           ...prev,
           { role: "user", content: `🎤 ${msg.text}`, id: generateId() },
-          { role: "ai", content: "", id: aiId },
+          { role: "ai", content: "", id: aiId, status: "Thinking" },
         ]);
         break;
       }
       case "llm_token": {
         const targetId = voiceAiMessageIdRef.current;
         if (!targetId) break;
+
+        let cleanText = msg.text;
+        const statusRegex = /\[STATUS:\s*([^\]]+)\]/g;
+        let match;
+        let newStatus = "";
+        while ((match = statusRegex.exec(msg.text)) !== null) {
+          newStatus = match[1];
+          cleanText = cleanText.replace(match[0], "");
+        }
+
         setMessages((prev) =>
           prev.map((m) =>
-            m.id === targetId ? { ...m, content: m.content + msg.text } : m,
+            m.id === targetId
+              ? {
+                  ...m,
+                  content: m.content + cleanText,
+                  status: newStatus ? newStatus : m.status,
+                }
+              : m,
           ),
         );
         break;
@@ -1356,6 +1426,7 @@ export default function Home() {
       const params = new URLSearchParams({
         session_id: sessionId,
         thread_id: "default",
+        ...(token && { token }),
       });
       // if (file) {
       //   // no-op placeholder: file_id is only known after /upload finishes,
@@ -1473,62 +1544,128 @@ export default function Home() {
   const sendMessage = useCallback(
     async (overrideInput?: string) => {
       const text = overrideInput ?? input;
-      if (!text.trim() && !file) return;
+      if (!text.trim() && files.length === 0) return;
 
-      const currentFile = file;
+      const currentFiles = [...files];
 
-      let fileObjectURL: string | undefined;
-      if (currentFile) {
-        fileObjectURL = URL.createObjectURL(currentFile);
-        objectURLsRef.current.push(fileObjectURL);
+      let fileObjectURLs: string[] = [];
+      if (currentFiles.length > 0) {
+        fileObjectURLs = currentFiles.map((f) => URL.createObjectURL(f));
+        objectURLsRef.current.push(...fileObjectURLs);
       }
 
       const newMessages: Message[] = [];
 
-      if (currentFile || text.trim()) {
+      if (currentFiles.length > 0 || text.trim()) {
         newMessages.push({
           role: "user",
           content: text.trim(),
           id: generateId(),
-          attachedFile: currentFile
-            ? {
-                name: currentFile.name,
-                size: currentFile.size,
-                type: currentFile.type,
-                url: fileObjectURL,
-              }
+          attachedFiles: currentFiles.length > 0
+            ? currentFiles.map((f, i) => ({
+                name: f.name,
+                size: f.size,
+                type: f.type,
+                url: fileObjectURLs[i],
+              }))
             : undefined,
         });
       }
 
       setMessages((prev) => [...prev, ...newMessages]);
       setInput("");
-      setFile(null);
+      setFiles([]);
       if (fileInputRef.current) fileInputRef.current.value = "";
       setLoading(true);
 
+      let uploadRes: any = null;
+
       try {
-        if (currentFile) {
+        if (currentFiles.length > 0) {
+          setProcessingStatus("Uploading PDF...");
           const fd = new FormData();
-          fd.append("file", currentFile);
+          currentFiles.forEach((f) => fd.append("files", f));
           fd.append("session_id", sessionId);
-          await axios.post(`${API}/upload`, fd);
+          uploadRes = await axios.post(`${API}/upload`, fd);
+          
+          setProcessingStatus("Queued for processing...");
+          // Poll for completion since the backend now processes PDFs asynchronously via RabbitMQ
+          const uploadedFileIds = uploadRes.data.files
+            .filter((f: any) => !f.duplicate)
+            .map((f: any) => f.file_id);
+
+          if (uploadedFileIds.length > 0) {
+            let allProcessed = false;
+            let pollAttempts = 0;
+            const MAX_POLL_ATTEMPTS = 60; // ~90 seconds max wait
+            while (!allProcessed && pollAttempts < MAX_POLL_ATTEMPTS) {
+              pollAttempts++;
+              await new Promise((resolve) => setTimeout(resolve, 1500));
+              try {
+                const statusRes = await axios.get(`${API}/upload/status/session/${sessionId}`);
+                const docs = statusRes.data.documents || [];
+                const relevantDocs = docs.filter((d: any) => uploadedFileIds.includes(d.file_id));
+                
+                // Show dynamic status from DB
+                const activeDoc = relevantDocs.find((d: any) => d.status !== "COMPLETED" && d.status !== "FAILED");
+                if (activeDoc) {
+                  if (activeDoc.status === "QUEUED") {
+                    setProcessingStatus("Queued in RabbitMQ...");
+                  } else if (activeDoc.status === "PROCESSING") {
+                    setProcessingStatus("Extracting & Chunking PDF...");
+                  } else {
+                    setProcessingStatus(`Status: ${activeDoc.status.toLowerCase()}...`);
+                  }
+                } else if (relevantDocs.length > 0) {
+                  const lastDoc = relevantDocs[relevantDocs.length - 1];
+                  if (lastDoc.status === "COMPLETED") {
+                    setProcessingStatus("Embedding & Indexing complete!");
+                  } else {
+                    setProcessingStatus(`Status: ${lastDoc.status.toLowerCase()}...`);
+                  }
+                }
+
+                // Only consider processed if we got data back and all relevant docs are in a terminal state
+                if (relevantDocs.length === uploadedFileIds.length) {
+                  allProcessed = relevantDocs.every((d: any) => 
+                    d.status === "COMPLETED" || d.status === "FAILED"
+                  );
+                }
+              } catch (e) {
+                console.error("Failed to poll status:", e);
+                // Keep trying
+              }
+            }
+            if (!allProcessed) {
+              console.warn("Document processing timed out after", MAX_POLL_ATTEMPTS, "attempts");
+            }
+          }
         }
+        setProcessingStatus("Thinking");
 
         // Add an empty AI message bubble that we fill in as chunks arrive
         const aiMessageId = generateId();
         setMessages((prev) => [
           ...prev,
-          { role: "ai", content: "", id: aiMessageId },
+          { role: "ai", content: "", id: aiMessageId, status: "Thinking" },
         ]);
         setLoading(false); // swap "thinking" bubble for the live-typing one
 
+        // Use the first uploaded file_id for targeted RAG retrieval
+        const activeFileId = currentFiles.length > 0
+          ? (uploadRes?.data?.files?.find((f: any) => !f.duplicate)?.file_id || null)
+          : null;
+
         const res = await fetch(`${API}/chat/stream`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { 
+            "Content-Type": "application/json",
+            ...(token && { "Authorization": `Bearer ${token}` }),
+          },
           body: JSON.stringify({
             message: text || "Summarize document",
             session_id: sessionId,
+            ...(activeFileId && { file_id: activeFileId }),
           }),
         });
 
@@ -1543,10 +1680,24 @@ export default function Home() {
 
           const chunkText = decoder.decode(value, { stream: true });
 
+          // Extract status updates: [STATUS: message]
+          let cleanChunk = chunkText;
+          const statusRegex = /\[STATUS:\s*([^\]]+)\]/g;
+          let match;
+          let newStatus = "";
+          while ((match = statusRegex.exec(chunkText)) !== null) {
+            newStatus = match[1];
+            cleanChunk = cleanChunk.replace(match[0], "");
+          }
+
           setMessages((prev) =>
             prev.map((m) =>
               m.id === aiMessageId
-                ? { ...m, content: m.content + chunkText }
+                ? {
+                    ...m,
+                    content: m.content + cleanChunk,
+                    status: newStatus ? newStatus : m.status,
+                  }
                 : m,
             ),
           );
@@ -1564,7 +1715,7 @@ export default function Home() {
         setLoading(false);
       }
     },
-    [input, file, sessionId],
+    [input, files, sessionId],
   );
 
   const regenerateLast = useCallback(() => {
@@ -1589,6 +1740,10 @@ export default function Home() {
       .map((m) => `${m.role === "user" ? "You" : "Aroma AI"}: ${m.content}`)
       .join("\n\n");
   };
+
+  if (!token) {
+    return <AuthScreen onAuthSuccess={handleAuthSuccess} />;
+  }
 
   return (
     <>
@@ -1829,7 +1984,10 @@ export default function Home() {
           </nav>
 
           <div className="px-4 py-3 border-t border-[#e3dfd1]">
-            <button className="flex items-center gap-2 text-[12.5px] text-[#a8a294] hover:text-[#3d3929] transition-colors">
+            <button 
+              onClick={handleLogout}
+              className="flex items-center gap-2 text-[12.5px] text-[#a8a294] hover:text-[#3d3929] transition-colors cursor-pointer"
+            >
               <svg
                 className="w-4 h-4"
                 fill="none"
@@ -1980,7 +2138,7 @@ export default function Home() {
                         />
                       </div>
                     ))}
-                    {loading && <ThinkingBubble />}
+                    {loading && <ThinkingBubble status={processingStatus} />}
                     <div ref={bottomRef} />
                   </div>
                 )}
@@ -1989,16 +2147,20 @@ export default function Home() {
               {/* ── Input area ── */}
               <div className="px-4 pb-4 pt-2.5 bg-white border-t border-[#e3dfd1] flex-shrink-0">
                 <div className="max-w-[680px] mx-auto">
-                  {file && (
-                    <div className="mb-2">
-                      <FileChip
-                        file={file}
-                        onRemove={() => {
-                          setFile(null);
-                          if (fileInputRef.current)
-                            fileInputRef.current.value = "";
-                        }}
-                      />
+                  {files.length > 0 && (
+                    <div className="mb-2 flex flex-wrap gap-2">
+                      {files.map((f, idx) => (
+                        <FileChip
+                          key={idx}
+                          file={f}
+                          onRemove={() => {
+                            setFiles((prev) => prev.filter((_, i) => i !== idx));
+                            if (fileInputRef.current && files.length === 1) {
+                              fileInputRef.current.value = "";
+                            }
+                          }}
+                        />
+                      ))}
                     </div>
                   )}
 
@@ -2016,9 +2178,15 @@ export default function Home() {
                     <input
                       ref={fileInputRef}
                       type="file"
+                      multiple
                       accept="application/pdf,image/*"
                       className="hidden"
-                      onChange={(e) => setFile(e.target.files?.[0] || null)}
+                      onChange={(e) => {
+                        if (e.target.files) {
+                          const newFiles = Array.from(e.target.files);
+                          setFiles((prev) => [...prev, ...newFiles]);
+                        }
+                      }}
                     />
                     <button
                       onClick={() => fileInputRef.current?.click()}
@@ -2098,10 +2266,10 @@ export default function Home() {
 
                     <button
                       onClick={() => sendMessage()}
-                      disabled={loading || (!input.trim() && !file)}
+                      disabled={loading || (!input.trim() && files.length === 0)}
                       className={`flex-shrink-0 p-2 rounded-xl transition-colors duration-150
                         ${
-                          (!input.trim() && !file) || loading
+                          (!input.trim() && files.length === 0) || loading
                             ? "bg-[#e8e4d9] text-[#c9c4b5] cursor-not-allowed"
                             : "bg-[#cc785c] hover:bg-[#b86a4f] text-white"
                         }`}

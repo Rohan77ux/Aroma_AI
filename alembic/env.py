@@ -19,7 +19,7 @@ if config.config_file_name is not None:
 # from myapp import mymodel
 # target_metadata = mymodel.Base.metadata
 from db import Base
-from models import session, message
+from models import session, message, document
 from mcp_client.models import MCPServer  # noqa: F401 — registers table with Base
 
 target_metadata = Base.metadata

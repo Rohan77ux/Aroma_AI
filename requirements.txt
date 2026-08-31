@@ -48,11 +48,19 @@ playwright>=1.44.0
 qdrant-client
 sentence-transformers
 pypdf
+PyMuPDF
 unstructured
 rank-bm25
 numpy
 scikit-learn
 whoosh
+langchain-text-splitters
+docx2txt
+
+# ===========================
+# RABBITMQ
+# ===========================
+aio-pika>=9.0.0
 
 # ===========================
 # DATABASE
@@ -60,6 +68,8 @@ whoosh
 sqlalchemy>=2.0
 psycopg2-binary
 alembic
+pyjwt
+passlib[bcrypt]
 
 # ===========================
 # REDIS
