@@ -77,6 +77,11 @@ passlib[bcrypt]
 redis[hiredis]>=5.0.0
 
 # ===========================
+# MINIO (Object Storage)
+# ===========================
+minio>=7.2.0
+
+# ===========================
 # ENVIRONMENT
 # ===========================
 python-dotenv

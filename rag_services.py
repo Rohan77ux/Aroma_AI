@@ -53,6 +53,14 @@ def calculate_file_hash(file_path: str) -> str:
     return sha256.hexdigest()
 
 
+def calculate_bytes_hash(data: bytes) -> str:
+    """
+    Calculate SHA-256 hash of raw bytes.
+    Used when the file is in memory (uploaded to MinIO without touching disk).
+    """
+    return hashlib.sha256(data).hexdigest()
+
+
 # ===========================
 # PDF text extraction
 # ===========================

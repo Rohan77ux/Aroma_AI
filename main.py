@@ -35,7 +35,8 @@ from qdrant_client import QdrantClient
 from qdrant_client.models import VectorParams, Distance
 
 # RAG services & RabbitMQ producer
-from rag_services import calculate_file_hash, check_duplicate
+from rag_services import calculate_file_hash, calculate_bytes_hash, check_duplicate
+from minio_client import upload_file as minio_upload, ensure_bucket
 from rag_rabbitmq.producer import publish_pdf_job, close as close_rabbitmq
 from crud.document import (
     create_document,
@@ -85,7 +86,7 @@ class AuthRequest(BaseModel):
     email: str
     password: str
 
-# Ensure uploads directory exists
+# Local uploads dir kept as fallback for legacy files
 UPLOADS_DIR = "uploads"
 os.makedirs(UPLOADS_DIR, exist_ok=True)
 
@@ -141,6 +142,7 @@ qdrant_client = QdrantClient(url="http://localhost:6333")
 
 @app.on_event("startup")
 def startup():
+    # Ensure Qdrant collection exists
     try:
         qdrant_client.get_collection("docs")
     except Exception:
@@ -151,6 +153,13 @@ def startup():
                 distance=Distance.COSINE,
             ),
         )
+
+    # Ensure MinIO bucket exists
+    try:
+        ensure_bucket()
+        logger.info("MinIO bucket ready")
+    except Exception as e:
+        logger.warning("MinIO bucket init failed (non-fatal): %s", e)
 
 @app.get("/")
 def home():
@@ -197,8 +206,8 @@ async def upload(
     """
     Upload one or more documents for RAG ingestion.
 
-    Files are saved to disk, metadata is stored in the DB,
-    and one RabbitMQ job is published per file. The actual
+    Files are uploaded to MinIO (object storage), metadata is stored
+    in the DB, and one RabbitMQ job is published per file. The actual
     PDF processing (extract → chunk → embed → Qdrant) happens
     asynchronously in the worker.
     """
@@ -225,18 +234,15 @@ async def upload(
             continue
 
         file_id = str(uuid.uuid4())
-        file_location = os.path.join(UPLOADS_DIR, f"{file_id}{ext}")
 
-        # Save uploaded file to persistent storage
-        with open(file_location, "wb") as f:
-            f.write(await file.read())
+        # Read file into memory
+        file_data = await file.read()
 
-        # Check for duplicates via file hash
-        file_hash = calculate_file_hash(file_location)
+        # Check for duplicates via file hash (in-memory, no disk)
+        file_hash = calculate_bytes_hash(file_data)
         existing_file_id = check_duplicate(qdrant_client, file_hash, session_id)
 
         if existing_file_id:
-            os.remove(file_location)
             results.append({
                 "filename": file.filename,
                 "file_id": existing_file_id,
@@ -245,12 +251,23 @@ async def upload(
             })
             continue
 
-        # Create document record in DB
+        # Upload to MinIO
+        try:
+            object_key = minio_upload(file_id, ext, file_data)
+        except Exception as e:
+            logger.error("MinIO upload failed for %s: %s", file.filename, e)
+            results.append({
+                "filename": file.filename,
+                "error": f"Storage upload failed: {e}",
+            })
+            continue
+
+        # Create document record in DB (file_path stores MinIO object key)
         create_document(
             db=db,
             file_id=file_id,
             filename=file.filename,
-            file_path=file_location,
+            file_path=object_key,
             file_hash=file_hash,
             session_id=session_id,
         )
@@ -259,7 +276,7 @@ async def upload(
         try:
             await publish_pdf_job(
                 file_id=file_id,
-                file_path=file_location,
+                object_key=object_key,
                 filename=file.filename,
                 session_id=session_id,
             )
@@ -368,6 +385,27 @@ def messages(
 
     msgs = get_messages(db, session_id)
     return [{"role": m.role, "content": m.content} for m in msgs]
+
+
+# ===========================
+# Cross-Session Memory API
+# ===========================
+from redis_client import get_user_memory, clear_user_memory
+
+
+@app.get("/memory")
+def get_memory(user_id: str = Depends(get_current_user_id)):
+    """Get the user's cross-session memory keywords."""
+    memories = get_user_memory(user_id)
+    return {"user_id": user_id, "memories": memories, "count": len(memories)}
+
+
+@app.delete("/memory")
+def delete_memory(user_id: str = Depends(get_current_user_id)):
+    """Clear all cross-session memory for the user."""
+    clear_user_memory(user_id)
+    return {"message": "Memory cleared", "user_id": user_id}
+
 
 
 # ===========================

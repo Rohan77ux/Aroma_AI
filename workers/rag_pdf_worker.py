@@ -68,35 +68,47 @@ async def process_message(message: aio_pika.abc.AbstractIncomingMessage) -> None
     body = json.loads(message.body.decode())
 
     file_id = body["file_id"]
-    file_path = body["file_path"]
+    object_key = body.get("object_key")       # New MinIO-based messages
+    file_path = body.get("file_path")          # Legacy local-path messages
     filename = body["filename"]
     session_id = body["session_id"]
 
     logger.info(
-        "Received job: file_id=%s, filename=%s, session_id=%s",
+        "Received job: file_id=%s, filename=%s, session_id=%s, object_key=%s",
         file_id,
         filename,
         session_id,
+        object_key or "(legacy: %s)" % file_path,
     )
 
     db = SessionLocal()
+    local_tmp_path = None  # Track temp file for cleanup
     try:
         # ── Mark as PROCESSING ──
         update_document_status(db, file_id, DocumentStatus.PROCESSING)
         logger.info("Status → PROCESSING: %s", file_id)
 
-        # ── Verify file still exists (resolve relative paths correctly) ──
-        if not os.path.isabs(file_path):
-            file_path = os.path.join(PROJECT_ROOT, file_path)
-
-        if not os.path.exists(file_path):
-            raise FileNotFoundError(f"PDF file not found: {file_path}")
+        # ── Get the file (MinIO or legacy local path) ──
+        if object_key:
+            # Download from MinIO to a temp file
+            from minio_client import download_file
+            local_tmp_path = await asyncio.to_thread(download_file, object_key)
+            file_path_to_process = local_tmp_path
+        elif file_path:
+            # Legacy fallback: file is on local disk
+            if not os.path.isabs(file_path):
+                file_path = os.path.join(PROJECT_ROOT, file_path)
+            if not os.path.exists(file_path):
+                raise FileNotFoundError(f"PDF file not found: {file_path}")
+            file_path_to_process = file_path
+        else:
+            raise ValueError("Message has neither object_key nor file_path")
 
         # ── Run the existing RAG pipeline in a separate thread ──
         from rag_services import calculate_file_hash
         from qdrant_client import QdrantClient as _QdrantClient
 
-        file_hash = await asyncio.to_thread(calculate_file_hash, file_path)
+        file_hash = await asyncio.to_thread(calculate_file_hash, file_path_to_process)
 
         # ── Check for duplicates in Qdrant (guard against re-queued messages) ──
         _qdrant = _QdrantClient(url=QDRANT_URL)
@@ -117,7 +129,7 @@ async def process_message(message: aio_pika.abc.AbstractIncomingMessage) -> None
         chunk_count = await asyncio.to_thread(
             functools.partial(
                 process_document,
-                file_path=file_path,
+                file_path=file_path_to_process,
                 file_id=file_id,
                 session_id=session_id,
                 file_hash=file_hash,
@@ -155,6 +167,13 @@ async def process_message(message: aio_pika.abc.AbstractIncomingMessage) -> None
 
     finally:
         db.close()
+        # Clean up temp file downloaded from MinIO
+        if local_tmp_path and os.path.exists(local_tmp_path):
+            try:
+                os.unlink(local_tmp_path)
+                logger.debug("Cleaned up temp file: %s", local_tmp_path)
+            except OSError:
+                pass
 
 
 # ===========================

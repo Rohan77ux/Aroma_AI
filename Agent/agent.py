@@ -17,7 +17,7 @@ from qdrant_client import QdrantClient
 from qdrant_client.models import Filter, FieldCondition, MatchValue
 from langgraph.graph import StateGraph, END
 from langgraph.prebuilt import create_react_agent
-from redis_client import get_chat_history, save_chat_history
+from redis_client import get_chat_history, save_chat_history, get_user_memory, save_user_memory
 from tools import web_search, scrape_url
 
 # ===========================
@@ -134,6 +134,47 @@ Rules:
 - has_docs: true if user references "the document", "the file", "the PDF", "uploaded", "the link in it", etc.
 Return ONLY raw JSON. No markdown. No explanation.
 """
+
+MEMORY_EXTRACTION_PROMPT = """You are a memory extractor. Given a user message and AI reply, extract the most important facts worth remembering for future conversations.
+
+Extract ONLY genuinely useful context such as:
+- User's stated preferences (language, framework, style)
+- Topics/technologies they are learning or working on
+- Specific projects or problems they mentioned
+- Personal context (role, experience level, goals)
+- Key decisions or conclusions reached
+
+Rules:
+- Output a JSON array of short keyword phrases (max 5 items)
+- Each phrase should be under 10 words
+- Skip greetings, generic questions, and trivial chit-chat — return [] if nothing is worth remembering
+- Do NOT repeat information that's already in the existing memory (provided below)
+- Return ONLY raw JSON array. No markdown. No explanation.
+
+Example output: ["learning binary trees in Python", "prefers detailed code examples", "building a React dashboard"]
+"""
+
+
+def extract_memory_keywords(user_msg: str, ai_reply: str, existing_memory: list[str]) -> list[str]:
+    """Use the LLM to extract important keywords/facts from the conversation turn."""
+    try:
+        memory_context = ""
+        if existing_memory:
+            memory_context = f"\n\nExisting memory (do NOT repeat these):\n" + "\n".join(f"- {m}" for m in existing_memory)
+
+        response = router_llm.invoke([
+            SystemMessage(content=MEMORY_EXTRACTION_PROMPT + memory_context),
+            HumanMessage(content=f"User: {user_msg}\n\nAI: {ai_reply[:500]}"),
+        ])
+
+        keywords = json.loads(response.content)
+        if isinstance(keywords, list):
+            # Filter out empty strings and limit to 5
+            return [k.strip() for k in keywords if k and k.strip()][:5]
+    except Exception as e:
+        print(f"[DEBUG memory extraction error]: {e}")
+
+    return []
 
 
 # ===========================
@@ -435,8 +476,18 @@ def answer_node(state: ChatState) -> dict:
     """Merge all context, call LLM, persist to Redis. Return ONLY reply."""
     print(f"[DEBUG answer_node] rag_context_len={len(state.get('rag_context') or '')} search_context={state.get('search_context')!r}")
     history = get_chat_history(state["session_id"])
+    user_id = state.get("user_id", "demo_user")
 
-    messages: list[BaseMessage] = [SystemMessage(content=SYSTEM_PROMPT)]
+    # Load cross-session memory
+    user_memory = get_user_memory(user_id)
+
+    # Build system prompt with memory context
+    system_prompt = SYSTEM_PROMPT
+    if user_memory:
+        memory_block = "\n".join(f"- {m}" for m in user_memory)
+        system_prompt += f"\n\n## User Memory (from past sessions):\nUse the following remembered context about this user when relevant. Do not explicitly mention that you have a memory unless asked.\n{memory_block}\n"
+
+    messages: list[BaseMessage] = [SystemMessage(content=system_prompt)]
     for msg in history:
         cls = HumanMessage if msg["role"] == "user" else AIMessage
         messages.append(cls(content=msg["content"]))
@@ -461,7 +512,7 @@ def answer_node(state: ChatState) -> dict:
 
     # MCP integration: if MCP tools available, use a ReAct agent so the
     # LLM can call them during answer generation. Otherwise, direct LLM call.
-    mcp_tools = _load_mcp_tools(state.get("user_id", "demo_user"))
+    mcp_tools = _load_mcp_tools(user_id)
 
     if mcp_tools:
         all_tools = [web_search, scrape_url] + mcp_tools
@@ -475,6 +526,12 @@ def answer_node(state: ChatState) -> dict:
     history.append({"role": "user", "content": state["user_msg"]})
     history.append({"role": "ai",   "content": reply})
     save_chat_history(state["session_id"], history[-10:])
+
+    # Extract and save cross-session memory
+    new_keywords = extract_memory_keywords(state["user_msg"], reply, user_memory)
+    if new_keywords:
+        updated_memory = user_memory + new_keywords
+        save_user_memory(user_id, updated_memory)
 
     return {"reply": reply}              # ← only own key
 
@@ -531,11 +588,22 @@ _graph = build_graph()
 # ===========================
 #  SHARED: build final messages for the LLM call
 # ===========================
-def _build_messages(state: ChatState) -> tuple[list[BaseMessage], list[dict]]:
-    """Same logic as answer_node, extracted so both chat() and chat_stream() use it."""
+def _build_messages(state: ChatState) -> tuple[list[BaseMessage], list[dict], list[str]]:
+    """Same logic as answer_node, extracted so both chat() and chat_stream() use it.
+    Returns (messages, history, user_memory)."""
     history = get_chat_history(state["session_id"])
+    user_id = state.get("user_id", "demo_user")
 
-    messages: list[BaseMessage] = [SystemMessage(content=SYSTEM_PROMPT)]
+    # Load cross-session memory
+    user_memory = get_user_memory(user_id)
+
+    # Build system prompt with memory context
+    system_prompt = SYSTEM_PROMPT
+    if user_memory:
+        memory_block = "\n".join(f"- {m}" for m in user_memory)
+        system_prompt += f"\n\n## User Memory (from past sessions):\nUse the following remembered context about this user when relevant. Do not explicitly mention that you have a memory unless asked.\n{memory_block}\n"
+
+    messages: list[BaseMessage] = [SystemMessage(content=system_prompt)]
     for msg in history:
         cls = HumanMessage if msg["role"] == "user" else AIMessage
         messages.append(cls(content=msg["content"]))
@@ -556,7 +624,7 @@ def _build_messages(state: ChatState) -> tuple[list[BaseMessage], list[dict]]:
     )
 
     messages.append(HumanMessage(content=final_user_msg))
-    return messages, history
+    return messages, history, user_memory
 
 
 # ===========================
@@ -652,7 +720,7 @@ def chat_stream(user_msg: str, session_id: str, file_id: str = None, user_id: st
 
         yield "[STATUS: Synthesizing answer...]"
 
-        messages, history = _build_messages(state)
+        messages, history, user_memory = _build_messages(state)
 
         # MCP integration: if MCP tools available, use ReAct agent
         # (non-streaming, since tool calls can't be streamed)
@@ -712,6 +780,12 @@ def chat_stream(user_msg: str, session_id: str, file_id: str = None, user_id: st
         history.append({"role": "user", "content": user_msg})
         history.append({"role": "ai",   "content": full_reply})
         save_chat_history(session_id, history[-10:])
+
+        # Extract and save cross-session memory
+        new_keywords = extract_memory_keywords(user_msg, full_reply, user_memory)
+        if new_keywords:
+            updated_memory = user_memory + new_keywords
+            save_user_memory(state.get("user_id", "demo_user"), updated_memory)
 
     except Exception as e:
         print("GRAPH STREAM ERROR:", e)

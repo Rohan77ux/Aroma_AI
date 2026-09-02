@@ -75,7 +75,7 @@ async def _get_channel() -> aio_pika.abc.AbstractChannel:
 
 async def publish_pdf_job(
     file_id: str,
-    file_path: str,
+    object_key: str,
     filename: str,
     session_id: str,
 ) -> None:
@@ -91,7 +91,7 @@ async def publish_pdf_job(
 
     message_body = {
         "file_id": file_id,
-        "file_path": file_path,
+        "object_key": object_key,
         "filename": filename,
         "session_id": session_id,
     }
