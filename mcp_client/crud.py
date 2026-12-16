@@ -41,15 +41,14 @@ def create_server(db: Session, user_id: str, data: MCPServerCreate) -> MCPServer
     """Register a new MCP server for a user."""
     _check_duplicate_name(db, user_id, data.name)
 
+    from mcp_client.policy import seal_token
     server = MCPServer(
         user_id=user_id,
         name=data.name,
         transport=data.transport,
         url=data.url,
-        headers=data.headers,
-        command=data.command,
-        args=data.args,
-        env=data.env,
+        enabled=data.enabled,
+        headers={"authorization_token": seal_token(data.auth_token)} if data.auth_token else None,
     )
     db.add(server)
     db.commit()
@@ -59,10 +58,14 @@ def create_server(db: Session, user_id: str, data: MCPServerCreate) -> MCPServer
 
 def get_server(db: Session, server_id: str, user_id: str) -> MCPServer:
     """Fetch a single MCP server by ID, scoped to user."""
-    server = db.query(MCPServer).filter(
-        MCPServer.id == server_id,
-        MCPServer.user_id == user_id,
-    ).first()
+    server = (
+        db.query(MCPServer)
+        .filter(
+            MCPServer.id == server_id,
+            MCPServer.user_id == user_id,
+        )
+        .first()
+    )
 
     if not server:
         raise HTTPException(
@@ -89,26 +92,24 @@ def update_server(
     server = get_server(db, server_id, user_id)
 
     update_data = data.model_dump(exclude_unset=True)
+    auth_token = update_data.pop("auth_token", None)
+    if auth_token is not None:
+        from mcp_client.policy import seal_token
+        server.headers = {"authorization_token": seal_token(auth_token)}
 
     # Validate name uniqueness if name is being changed
     if "name" in update_data and update_data["name"] != server.name:
         _check_duplicate_name(db, user_id, update_data["name"], exclude_id=server_id)
 
-    # Cross-validate transport + fields after merge
-    new_transport = update_data.get("transport", server.transport)
-    new_url = update_data.get("url", server.url)
-    new_command = update_data.get("command", server.command)
+    if update_data.get("enabled", server.enabled):
+        from mcp_client.policy import endpoint
 
-    if new_transport == "http" and not new_url:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="HTTP transport requires 'url'.",
-        )
-    if new_transport == "stdio" and not new_command:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="STDIO transport requires 'command'.",
-        )
+        try:
+            endpoint(update_data.get("url", server.url))
+            if update_data.get("transport", server.transport) != "http":
+                raise ValueError("Unsupported transport")
+        except ValueError as exc:
+            raise HTTPException(422, str(exc))
 
     for key, value in update_data.items():
         setattr(server, key, value)
@@ -129,8 +130,4 @@ def set_server_enabled(
     db: Session, server_id: str, user_id: str, enabled: bool
 ) -> MCPServer:
     """Enable or disable an MCP server."""
-    server = get_server(db, server_id, user_id)
-    server.enabled = enabled
-    db.commit()
-    db.refresh(server)
-    return server
+    return update_server(db, server_id, user_id, MCPServerUpdate(enabled=enabled))

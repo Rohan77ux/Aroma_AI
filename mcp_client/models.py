@@ -1,12 +1,12 @@
 """
 SQLAlchemy model for persisting MCP server configurations.
 
-Each user can register multiple MCP servers (HTTP or STDIO transport).
+Each user can register multiple MCP servers (approved streamable HTTPS transport).
 Servers can be individually enabled/disabled without deletion.
 """
 
 import uuid
-from sqlalchemy import Column, String, Boolean, Text, TIMESTAMP, JSON
+from sqlalchemy import Column, String, Boolean, Text, TIMESTAMP, JSON, UniqueConstraint
 from sqlalchemy.sql import func
 
 from db import Base
@@ -26,7 +26,7 @@ class MCPServer(Base):
     url = Column(Text, nullable=True)
     headers = Column(JSON, nullable=True)
 
-    # STDIO transport fields
+    # Legacy data retained for migration only. Never executed.
     command = Column(String, nullable=True)
     args = Column(JSON, nullable=True)
     env = Column(JSON, nullable=True)
@@ -46,23 +46,29 @@ class MCPServer(Base):
             f"transport={self.transport!r}, enabled={self.enabled})>"
         )
 
-    def to_client_config(self) -> dict:
-        """Convert this record into the dict format expected by MultiServerMCPClient."""
-        if self.transport in ("http", "sse"):
-            config = {
-                "transport": self.transport,
-                "url": self.url,
-            }
-            if self.headers:
-                config["headers"] = self.headers
-        elif self.transport == "stdio":
-            config = {
-                "transport": "stdio",
-                "command": self.command,
-                "args": self.args or [],
-            }
-            if self.env:
-                config["env"] = self.env
-        else:
-            raise ValueError(f"Unknown transport: {self.transport!r}")
+    def to_client_config(self):
+        from mcp_client.policy import client_factory, endpoint
+
+        if self.transport != "http":
+            raise ValueError("Unsupported legacy integration")
+        url = endpoint(self.url)
+        config = {
+            "transport": "streamable_http",
+            "url": url,
+            "httpx_client_factory": client_factory(url),
+        }
+        if self.headers and self.headers.get("authorization_token"):
+            from mcp_client.policy import open_token
+            config["headers"] = {"Authorization": "Bearer " + open_token(self.headers["authorization_token"])}
         return config
+
+
+class OAuthCredential(Base):
+    __tablename__ = "oauth_credentials"
+    __table_args__ = (UniqueConstraint("user_id", "provider", name="uq_oauth_user_provider"),)
+
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = Column(String, nullable=False, index=True)
+    provider = Column(String, nullable=False)
+    email = Column(String, nullable=False)
+    encrypted_refresh_token = Column(Text, nullable=False)

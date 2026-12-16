@@ -1,9 +1,16 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback } from "react";
+import {
+  useState,
+  useRef,
+  useEffect,
+  useCallback,
+  useEffectEvent,
+} from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import axios from "axios";
+import { api, API, errorText, streamChat, uploadFiles } from "./client";
+import MCPSettingsModal from "./integrations";
 import AuthScreen from "./auth";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
 import { oneLight } from "react-syntax-highlighter/dist/esm/styles/prism";
@@ -14,7 +21,12 @@ type Message = {
   audio?: string;
   id: string;
   thinking?: boolean;
-  attachedFiles?: Array<{ name: string; size: number; type: string; url?: string }>;
+  attachedFiles?: Array<{
+    name: string;
+    size: number;
+    type: string;
+    url?: string;
+  }>;
   status?: string;
 };
 
@@ -24,7 +36,6 @@ type Session = {
   created_at: string;
 };
 
-const API = "http://127.0.0.1:8000";
 // Derive the WS origin from the HTTP API origin (http -> ws, https -> wss)
 const WS_API = API.replace(/^http/, "ws");
 
@@ -47,13 +58,13 @@ class PCMProcessor extends AudioWorkletProcessor {
   }
   process(inputs) {
     const input = inputs[0];
-    if (input && input.length > 0) {
+    if (input && input.length > 0 && input[0] && input[0].length > 0) {
       const channelData = input[0];
       for (let i = 0; i < channelData.length; i++) {
         this.buffer.push(channelData[i]);
       }
       const outLength = Math.floor(this.buffer.length / this.ratio);
-      if (outLength > 0) {
+      if (outLength >= 800) {
         const pcm16 = new Int16Array(outLength);
         for (let i = 0; i < outLength; i++) {
           const srcIndex = Math.floor(i * this.ratio);
@@ -72,47 +83,66 @@ registerProcessor("pcm-processor", PCMProcessor);
 `;
 
 // ── Gapless PCM16 @16kHz playback queue for incoming TTS audio ──
-// class PCMPlayer {
-//   private audioContext: AudioContext;
-//   private sampleRate: number;
-//   private nextStartTime: number;
+class PCMPlayer {
+  private audioContext: AudioContext;
+  private sampleRate: number;
+  private nextStartTime: number;
+  private activeSources: AudioBufferSourceNode[] = [];
 
-//   constructor(audioContext: AudioContext, sampleRate = 16000) {
-//     this.audioContext = audioContext;
-//     this.sampleRate = sampleRate;
-//     this.nextStartTime = 0;
-//   }
+  constructor(audioContext: AudioContext, sampleRate = 16000) {
+    this.audioContext = audioContext;
+    this.sampleRate = sampleRate;
+    this.nextStartTime = 0;
+  }
 
-//   playChunk(int16Buffer: ArrayBuffer) {
-//     const int16 = new Int16Array(int16Buffer);
-//     if (int16.length === 0) return;
+  playChunk(int16Buffer: ArrayBuffer) {
+    if (this.audioContext.state === "suspended") {
+      this.audioContext.resume().catch(() => {});
+    }
+    const usableBytes = int16Buffer.byteLength - (int16Buffer.byteLength % 2);
+    if (usableBytes < 2) return;
+    const int16 = new Int16Array(int16Buffer, 0, usableBytes / 2);
 
-//     const float32 = new Float32Array(int16.length);
-//     for (let i = 0; i < int16.length; i++) {
-//       float32[i] = int16[i] / 0x8000;
-//     }
+    const float32 = new Float32Array(int16.length);
+    for (let i = 0; i < int16.length; i++) {
+      float32[i] = int16[i] / 0x8000;
+    }
 
-//     const audioBuffer = this.audioContext.createBuffer(
-//       1,
-//       float32.length,
-//       this.sampleRate,
-//     );
-//     audioBuffer.copyToChannel(float32, 0);
+    const audioBuffer = this.audioContext.createBuffer(
+      1,
+      float32.length,
+      this.sampleRate,
+    );
+    audioBuffer.copyToChannel(float32, 0);
 
-//     const source = this.audioContext.createBufferSource();
-//     source.buffer = audioBuffer;
-//     source.connect(this.audioContext.destination);
+    const source = this.audioContext.createBufferSource();
+    source.buffer = audioBuffer;
+    source.connect(this.audioContext.destination);
 
-//     const now = this.audioContext.currentTime;
-//     const startTime = Math.max(now, this.nextStartTime);
-//     source.start(startTime);
-//     this.nextStartTime = startTime + audioBuffer.duration;
-//   }
+    source.onended = () => {
+      const idx = this.activeSources.indexOf(source);
+      if (idx !== -1) {
+        this.activeSources.splice(idx, 1);
+      }
+    };
+    this.activeSources.push(source);
 
-//   reset() {
-//     this.nextStartTime = 0;
-//   }
-// }
+    const now = this.audioContext.currentTime;
+    const startTime = Math.max(now, this.nextStartTime);
+    source.start(startTime);
+    this.nextStartTime = startTime + audioBuffer.duration;
+  }
+
+  reset() {
+    this.nextStartTime = 0;
+    for (const src of this.activeSources) {
+      try {
+        src.stop();
+      } catch {}
+    }
+    this.activeSources = [];
+  }
+}
 
 // ── Copy-to-clipboard button (used on code blocks) ─────────────
 function CopyButton({ text }: { text: string }) {
@@ -139,7 +169,7 @@ function CopyButton({ text }: { text: string }) {
     <button
       onClick={handleCopy}
       className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[12px] font-medium
-        text-[#8a8579] hover:text-[#3d3929] transition-colors duration-150"
+        text-[#676152] hover:text-[#3d3929] transition-colors duration-150"
     >
       {copied ? (
         <>
@@ -195,7 +225,7 @@ function CodeBlock({
   return (
     <div className="my-3 rounded-2xl overflow-hidden border border-[#e8e4d9] bg-[#faf9f5]">
       <div className="flex items-center justify-between px-3 py-2 bg-white border-b border-[#e8e4d9]">
-        <span className="text-[11px] font-semibold text-[#8a8579] px-2.5 py-1 rounded-lg bg-[#f0eee5]">
+        <span className="text-[11px] font-semibold text-[#676152] px-2.5 py-1 rounded-lg bg-[#f0eee5]">
           {languageLabel}
         </span>
         <CopyButton text={codeText} />
@@ -233,9 +263,9 @@ function ShareButton({ getShareText }: { getShareText: () => string }) {
     const text = getShareText();
     if (!text.trim()) return;
 
-    if (typeof navigator !== "undefined" && (navigator as any).share) {
+    if (typeof navigator !== "undefined" && navigator.share) {
       try {
-        await (navigator as any).share({
+        await navigator.share({
           title: "Aroma AI conversation",
           text,
         });
@@ -265,7 +295,7 @@ function ShareButton({ getShareText }: { getShareText: () => string }) {
     <button
       onClick={handleShare}
       title="Share conversation"
-      className="w-9 h-9 flex items-center justify-center rounded-xl text-[#a8a294] hover:text-[#3d3929] hover:bg-[#f0eee5] transition-colors duration-150"
+      className="w-9 h-9 flex items-center justify-center rounded-xl text-[#696458] hover:text-[#3d3929] hover:bg-[#f0eee5] transition-colors duration-150"
     >
       {status === "copied" ? (
         <svg
@@ -304,18 +334,18 @@ function ShareButton({ getShareText }: { getShareText: () => string }) {
 function ThinkingBubble({ status }: { status?: string | null }) {
   return (
     <div className="flex items-start gap-3">
-      <div className="flex-shrink-0 w-8 h-8 rounded-full bg-[#cc785c] flex items-center justify-center shadow-sm">
+      <div className="flex-shrink-0 w-8 h-8 rounded-full bg-[#9e4a31] flex items-center justify-center shadow-sm">
         <span className="text-xs font-bold text-white">A</span>
       </div>
       <div className="bg-white border border-[#e8e4d9] rounded-2xl rounded-tl-sm px-5 py-3.5 shadow-sm">
         <div className="flex items-center gap-1.5">
-          <span className="text-[10.5px] text-[#a8a294] font-medium tracking-[0.18em] uppercase mr-2">
+          <span className="text-[10.5px] text-[#696458] font-medium tracking-[0.18em] uppercase mr-2">
             {status || "Thinking"}
           </span>
           {[0, 1, 2].map((i) => (
             <span
               key={i}
-              className="w-1.5 h-1.5 rounded-full bg-[#cc785c]"
+              className="w-1.5 h-1.5 rounded-full bg-[#9e4a31]"
               style={{
                 animation: `dot-pulse 1.4s ease-in-out ${i * 0.2}s infinite`,
               }}
@@ -361,7 +391,7 @@ function NavItem({
     <button
       onClick={onClick}
       className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-[13px] font-medium transition-colors duration-150
-        ${active ? "bg-white text-[#3d3929] shadow-sm border border-[#e8e4d9]" : "text-[#8a8579] hover:text-[#3d3929] hover:bg-white/60"}`}
+        ${active ? "bg-white text-[#3d3929] shadow-sm border border-[#e8e4d9]" : "text-[#676152] hover:text-[#3d3929] hover:bg-white/60"}`}
     >
       <span className="flex items-center gap-2.5">
         {icon}
@@ -389,14 +419,14 @@ function HistoryItem({
     >
       <span
         className={`mt-0.5 w-3.5 h-3.5 rounded-[5px] border flex-shrink-0 ${
-          active ? "bg-[#cc785c] border-[#cc785c]" : "border-[#d3cfc2]"
+          active ? "bg-[#9e4a31] border-[#9e4a31]" : "border-[#d3cfc2]"
         }`}
       />
       <span className="min-w-0">
         <p className="text-[12.5px] font-semibold text-[#5a5648] truncate">
           {session.title || "New conversation"}
         </p>
-        <p className="text-[11px] text-[#a8a294] truncate mt-0.5">
+        <p className="text-[11px] text-[#696458] truncate mt-0.5">
           {new Date(session.created_at).toLocaleDateString("en-US", {
             month: "short",
             day: "numeric",
@@ -415,33 +445,13 @@ function FileAttachmentBubble({
 }) {
   if (!attachedFile) return null;
 
-  const isImage = attachedFile.type.startsWith("image/");
   const isPDF = attachedFile.type === "application/pdf";
   const sizeKB = (attachedFile.size / 1024).toFixed(0);
 
   const handleOpen = () => {
-    if (attachedFile.url) window.open(attachedFile.url, "_blank");
+    if (attachedFile.url)
+      window.open(attachedFile.url, "_blank", "noopener,noreferrer");
   };
-
-  if (isImage && attachedFile.url) {
-    return (
-      <div className="flex justify-end mb-1">
-        <div
-          className="max-w-[72%] rounded-2xl rounded-tr-sm overflow-hidden cursor-pointer border border-[#e8e4d9] hover:border-[#cc785c] transition-all duration-300 group relative shadow-sm"
-          onClick={handleOpen}
-        >
-          <img
-            src={attachedFile.url}
-            alt={attachedFile.name}
-            className="w-full max-h-64 object-cover transition-transform duration-500 group-hover:scale-[1.03]"
-          />
-          <p className="text-white/90 text-[11px] px-3 py-1.5 bg-black/45 truncate backdrop-blur-sm">
-            {attachedFile.name}
-          </p>
-        </div>
-      </div>
-    );
-  }
 
   return (
     <div className="flex justify-end mb-1">
@@ -452,7 +462,7 @@ function FileAttachmentBubble({
         <div className="flex-shrink-0 w-9 h-9 rounded-xl bg-[#ecdcc2] group-hover:bg-[#e4cfae] transition flex items-center justify-center">
           {isPDF ? (
             <svg
-              className="w-5 h-5 text-[#b35f3f]"
+              className="w-5 h-5 text-[#92452a]"
               fill="none"
               stroke="currentColor"
               viewBox="0 0 24 24"
@@ -466,7 +476,7 @@ function FileAttachmentBubble({
             </svg>
           ) : (
             <svg
-              className="w-5 h-5 text-[#b35f3f]"
+              className="w-5 h-5 text-[#92452a]"
               fill="none"
               stroke="currentColor"
               viewBox="0 0 24 24"
@@ -484,7 +494,7 @@ function FileAttachmentBubble({
           <p className="text-[#3d3929] text-[13px] font-medium truncate">
             {attachedFile.name}
           </p>
-          <p className="text-[#a8a294] text-[11px] mt-0.5 flex items-center gap-1">
+          <p className="text-[#696458] text-[11px] mt-0.5 flex items-center gap-1">
             <span>
               {isPDF ? "PDF" : attachedFile.type.split("/")[1]?.toUpperCase()}
             </span>
@@ -519,11 +529,13 @@ function MessageActions({
   return (
     <div className="flex items-center gap-1 mt-2 ml-1">
       <button
+        aria-label="Helpful"
+        aria-pressed={feedback === "up"}
         onClick={() => setFeedback(feedback === "up" ? null : "up")}
         className={`w-7 h-7 flex items-center justify-center rounded-lg transition-colors ${
           feedback === "up"
             ? "text-[#6a8f6b] bg-[#eaf2ea]"
-            : "text-[#a8a294] hover:text-[#3d3929] hover:bg-[#f0eee5]"
+            : "text-[#696458] hover:text-[#3d3929] hover:bg-[#f0eee5]"
         }`}
       >
         <svg
@@ -541,11 +553,13 @@ function MessageActions({
         </svg>
       </button>
       <button
+        aria-label="Unhelpful"
+        aria-pressed={feedback === "down"}
         onClick={() => setFeedback(feedback === "down" ? null : "down")}
         className={`w-7 h-7 flex items-center justify-center rounded-lg transition-colors ${
           feedback === "down"
             ? "text-[#c2554a] bg-[#fbeae8]"
-            : "text-[#a8a294] hover:text-[#3d3929] hover:bg-[#f0eee5]"
+            : "text-[#696458] hover:text-[#3d3929] hover:bg-[#f0eee5]"
         }`}
       >
         <svg
@@ -564,7 +578,7 @@ function MessageActions({
       </button>
       <button
         onClick={handleCopy}
-        className="w-7 h-7 flex items-center justify-center rounded-lg text-[#a8a294] hover:text-[#3d3929] hover:bg-[#f0eee5] transition-colors"
+        className="w-7 h-7 flex items-center justify-center rounded-lg text-[#696458] hover:text-[#3d3929] hover:bg-[#f0eee5] transition-colors"
         title="Copy response"
       >
         {copied ? (
@@ -600,7 +614,7 @@ function MessageActions({
       {onRegenerate && (
         <button
           onClick={onRegenerate}
-          className="flex items-center gap-1.5 ml-2 px-2.5 py-1 rounded-lg text-[12px] font-medium text-[#a8a294] hover:text-[#3d3929] hover:bg-[#f0eee5] transition-colors"
+          className="flex items-center gap-1.5 ml-2 px-2.5 py-1 rounded-lg text-[12px] font-medium text-[#696458] hover:text-[#3d3929] hover:bg-[#f0eee5] transition-colors"
         >
           <svg
             className="w-3.5 h-3.5"
@@ -643,7 +657,7 @@ function ChatMessage({
           ))}
         {msg.content && (
           <div className="flex justify-end">
-            <div className="max-w-[72%] bg-[#3d3929] text-white px-4 py-3 rounded-2xl rounded-tr-sm text-sm leading-relaxed">
+            <div className="max-w-[72%] whitespace-pre-wrap break-words bg-[#3d3929] text-white px-4 py-3 rounded-2xl rounded-tr-sm text-sm leading-relaxed">
               {msg.content}
             </div>
           </div>
@@ -654,7 +668,7 @@ function ChatMessage({
 
   return (
     <div className="flex items-start gap-3">
-      <div className="flex-shrink-0 w-8 h-8 rounded-full bg-[#cc785c] flex items-center justify-center shadow-sm mt-0.5">
+      <div className="flex-shrink-0 w-8 h-8 rounded-full bg-[#9e4a31] flex items-center justify-center shadow-sm mt-0.5">
         <span className="text-xs font-bold text-white">A</span>
       </div>
       <div className="flex-1 min-w-0">
@@ -664,16 +678,17 @@ function ChatMessage({
               className="prose prose-sm max-w-none leading-relaxed
                 prose-p:text-[#3d3929] prose-p:leading-relaxed
                 prose-headings:text-[#262420] prose-headings:font-semibold
-                prose-code:bg-[#f5ecdf] prose-code:text-[#b35f3f] prose-code:px-1.5 prose-code:py-0.5 prose-code:rounded prose-code:text-xs prose-code:before:content-[''] prose-code:after:content-['']
-                prose-a:text-[#b35f3f] prose-a:no-underline hover:prose-a:underline
+                prose-code:bg-[#f5ecdf] prose-code:text-[#92452a] prose-code:px-1.5 prose-code:py-0.5 prose-code:rounded prose-code:text-xs prose-code:before:content-[''] prose-code:after:content-['']
+                prose-a:text-[#92452a] prose-a:no-underline hover:prose-a:underline
                 prose-strong:text-[#262420] prose-li:text-[#3d3929]
                 prose-ul:space-y-1 prose-ol:space-y-1
-                prose-blockquote:border-l-[#cc785c] prose-blockquote:text-[#8a8579]"
+                prose-blockquote:border-l-[#9e4a31] prose-blockquote:text-[#676152]"
             >
               <ReactMarkdown
                 remarkPlugins={[remarkGfm]}
                 components={{
-                  code({ className, children, ...props }: any) {
+                  img: ({ alt }) => <span>{alt}</span>,
+                  code({ className, children, ...props }) {
                     const isBlock =
                       /language-(\w+)/.test(className || "") ||
                       String(children).includes("\n");
@@ -687,7 +702,7 @@ function ChatMessage({
                       </code>
                     );
                   },
-                  pre({ children }: any) {
+                  pre({ children }) {
                     return <>{children}</>;
                   },
                 }}
@@ -696,14 +711,14 @@ function ChatMessage({
               </ReactMarkdown>
             </div>
           ) : (
-            <div className="flex items-center gap-1.5 py-1">
-              <span className="text-[10.5px] text-[#a8a294] font-medium tracking-[0.18em] uppercase mr-2 animate-pulse">
+            <div role="status" className="flex items-center gap-1.5 py-1">
+              <span className="text-[10.5px] text-[#696458] font-medium tracking-[0.18em] uppercase mr-2 animate-pulse">
                 {msg.status || "Thinking"}
               </span>
               {[0, 1, 2].map((i) => (
                 <span
                   key={i}
-                  className="w-1.5 h-1.5 rounded-full bg-[#cc785c]"
+                  className="w-1.5 h-1.5 rounded-full bg-[#9e4a31]"
                   style={{
                     animation: `dot-pulse 1.4s ease-in-out ${i * 0.2}s infinite`,
                   }}
@@ -730,72 +745,54 @@ function ChatMessage({
 
 // ── File preview chip (input area) ────────────────────────────
 function FileChip({ file, onRemove }: { file: File; onRemove: () => void }) {
-  const isImage = file.type.startsWith("image/");
-  const isPDF = file.type === "application/pdf";
-  const [preview, setPreview] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (isImage) {
-      const url = URL.createObjectURL(file);
-      setPreview(url);
-      return () => URL.revokeObjectURL(url);
-    }
-  }, [file, isImage]);
-
+  const isPDF = file.name.toLowerCase().endsWith(".pdf");
   return (
     <div className="flex items-center gap-2 bg-white border border-[#e8e4d9] px-2.5 py-1.5 rounded-xl max-w-[220px] group shadow-sm">
-      {isImage && preview ? (
-        <img
-          src={preview}
-          alt=""
-          className="w-7 h-7 rounded-lg object-cover flex-shrink-0"
-        />
-      ) : (
-        <div
-          className={`w-7 h-7 rounded-lg flex items-center justify-center flex-shrink-0 ${isPDF ? "bg-[#fbeae8]" : "bg-[#f5ecdf]"}`}
-        >
-          {isPDF ? (
-            <svg
-              className="w-3.5 h-3.5 text-[#c2554a]"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth={2}
-                d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
-              />
-            </svg>
-          ) : (
-            <svg
-              className="w-3.5 h-3.5 text-[#b35f3f]"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth={2}
-                d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13"
-              />
-            </svg>
-          )}
-        </div>
-      )}
+      <div
+        className={`w-7 h-7 rounded-lg flex items-center justify-center flex-shrink-0 ${isPDF ? "bg-[#fbeae8]" : "bg-[#f5ecdf]"}`}
+      >
+        {isPDF ? (
+          <svg
+            className="w-3.5 h-3.5 text-[#c2554a]"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+          >
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeWidth={2}
+              d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
+            />
+          </svg>
+        ) : (
+          <svg
+            className="w-3.5 h-3.5 text-[#92452a]"
+            fill="none"
+            stroke="currentColor"
+            viewBox="0 0 24 24"
+          >
+            <path
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              strokeWidth={2}
+              d="M15.172 7l-6.586 6.586a2 2 0 102.828 2.828l6.414-6.586a4 4 0 00-5.656-5.656l-6.415 6.585a6 6 0 108.486 8.486L20.5 13"
+            />
+          </svg>
+        )}
+      </div>
       <div className="flex-1 min-w-0">
         <p className="text-[11px] text-[#5a5648] truncate leading-tight">
           {file.name}
         </p>
-        <p className="text-[10px] text-[#a8a294]">
+        <p className="text-[10px] text-[#696458]">
           {(file.size / 1024).toFixed(0)} KB
         </p>
       </div>
       <button
+        aria-label={`Remove ${file.name}`}
         onClick={onRemove}
-        className="ml-1 text-[#c9c4b5] hover:text-[#5a5648] transition flex-shrink-0 opacity-0 group-hover:opacity-100"
+        className="ml-1 text-[#696458] hover:text-[#5a5648] transition flex-shrink-0"
       >
         <svg
           className="w-3.5 h-3.5"
@@ -821,7 +818,7 @@ function DragOverlay() {
     <div className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-[#faf9f5]/92 backdrop-blur-md border-2 border-dashed border-[#e0c5a3] pointer-events-none">
       <div className="w-16 h-16 rounded-2xl bg-[#f5ecdf] border border-[#e8d4b8] flex items-center justify-center mb-4 animate-[float_2.4s_ease-in-out_infinite]">
         <svg
-          className="w-8 h-8 text-[#cc785c]"
+          className="w-8 h-8 text-[#9e4a31]"
           fill="none"
           stroke="currentColor"
           viewBox="0 0 24 24"
@@ -837,7 +834,7 @@ function DragOverlay() {
       <p className="text-[#262420] font-semibold text-base tracking-tight">
         Drop your file here
       </p>
-      <p className="text-[#a8a294] text-sm mt-1">PDF or image</p>
+      <p className="text-[#696458] text-sm mt-1">PDF, TXT or DOCX</p>
     </div>
   );
 }
@@ -853,14 +850,14 @@ function EmptyState({ onSuggestion }: { onSuggestion: (s: string) => void }) {
 
   return (
     <div className="relative flex flex-col items-center justify-center h-full px-6 text-center select-none">
-      <div className="relative w-14 h-14 rounded-2xl bg-[#cc785c] flex items-center justify-center shadow-md mb-5">
+      <div className="relative w-14 h-14 rounded-2xl bg-[#9e4a31] flex items-center justify-center shadow-md mb-5">
         <span className="text-xl font-black text-white">A</span>
       </div>
       <h2 className="text-[22px] font-semibold text-[#262420] mb-2 tracking-tight">
         How can I help you today?
       </h2>
-      <p className="text-[#a8a294] text-[13px] mb-8 max-w-xs leading-relaxed">
-        Ask anything, upload a PDF or image, or speak your question.
+      <p className="text-[#696458] text-[13px] mb-8 max-w-xs leading-relaxed">
+        Ask anything, upload a PDF, TXT or DOCX, or speak your question.
       </p>
       <div className="grid grid-cols-2 gap-2.5 w-full max-w-sm">
         {suggestions.map((s) => (
@@ -881,293 +878,75 @@ function EmptyState({ onSuggestion }: { onSuggestion: (s: string) => void }) {
 }
 
 // ── MCP Settings Modal ─────────────────────────────────────────
-function MCPSettingsModal({ onClose }: { onClose: () => void }) {
-  const [servers, setServers] = useState<any[]>([]);
-  const [isAdding, setIsAdding] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [testResults, setTestResults] = useState<Record<string, { reachable: boolean; error?: string }>>({});
+type VoiceEvent = { type: string; text: string; message?: string };
+type StoredMessage = { id: number; content: string; role: "user" | "ai" };
 
-  // Add Server Form State
-  const [name, setName] = useState("");
-  const [transport, setTransport] = useState<"http" | "stdio" | "sse">("stdio");
-  const [url, setUrl] = useState("");
-  const [headersJson, setHeadersJson] = useState("");
-  const [command, setCommand] = useState("");
-  const [args, setArgs] = useState("");
-  const [addingError, setAddingError] = useState("");
-  const [isSubmitting, setIsSubmitting] = useState(false);
-
-  const fetchServers = async () => {
-    setLoading(true);
-    try {
-      const res = await axios.get(`${API}/mcp/servers`);
-      setServers(res.data);
-    } catch (err: any) {
-      setError(err.response?.data?.detail || err.message || "Failed to fetch servers");
-    } finally {
-      setLoading(false);
-    }
-  };
-
+export default function Home() {
+  const [email, setEmail] = useState<string | null>(null);
+  const [checking, setChecking] = useState(true);
   useEffect(() => {
-    fetchServers();
+    let live = true;
+    const signout = () => setEmail(null);
+    window.addEventListener("aroma-signout", signout);
+    api
+      .get("/auth/me")
+      .then(({ data }) => {
+        if (live && data.authenticated) setEmail(data.email);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (live) setChecking(false);
+      });
+    return () => {
+      live = false;
+      window.removeEventListener("aroma-signout", signout);
+    };
   }, []);
-
-  const handleToggle = async (id: string, currentlyEnabled: boolean) => {
-    try {
-      const endpoint = currentlyEnabled ? "disable" : "enable";
-      await axios.post(`${API}/mcp/servers/${id}/${endpoint}`);
-      fetchServers();
-    } catch (err: any) {
-      alert("Failed to toggle server: " + (err.response?.data?.detail || err.message));
-    }
-  };
-
-  const handleDelete = async (id: string) => {
-    if (!confirm("Are you sure you want to delete this server?")) return;
-    try {
-      await axios.delete(`${API}/mcp/servers/${id}`);
-      fetchServers();
-    } catch (err: any) {
-      alert("Failed to delete server: " + (err.response?.data?.detail || err.message));
-    }
-  };
-
-  const handleTest = async (id: string) => {
-    setTestResults((prev) => ({ ...prev, [id]: { reachable: false, error: "Testing..." } }));
-    try {
-      const res = await axios.post(`${API}/mcp/servers/${id}/test`);
-      setTestResults((prev) => ({ ...prev, [id]: res.data }));
-    } catch (err: any) {
-      setTestResults((prev) => ({
-        ...prev,
-        [id]: { reachable: false, error: err.response?.data?.detail || err.message },
-      }));
-    }
-  };
-
-  const handleAddServer = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setAddingError("");
-    setIsSubmitting(true);
-    try {
-      const payload: any = { name, transport };
-      if (transport === "http" || transport === "sse") {
-        if (!url) throw new Error(`URL is required for ${transport.toUpperCase()} transport`);
-        payload.url = url;
-        if (headersJson.trim()) {
-          try {
-            payload.headers = JSON.parse(headersJson);
-          } catch (e) {
-            throw new Error("Headers must be valid JSON");
-          }
-        }
-      } else {
-        if (!command) throw new Error("Command is required for STDIO transport");
-        payload.command = command;
-        payload.args = args.split(",").map((a) => a.trim()).filter((a) => a);
-      }
-      await axios.post(`${API}/mcp/servers`, payload);
-      setIsAdding(false);
-      setName("");
-      setUrl("");
-      setHeadersJson("");
-      setCommand("");
-      setArgs("");
-      fetchServers();
-    } catch (err: any) {
-      setAddingError(err.response?.data?.detail || err.message || "Failed to add server");
-    } finally {
-      setIsSubmitting(false);
-    }
-  };
-
-  return (
-    <div className="fixed inset-0 bg-black/40 z-[100] flex items-center justify-center p-4">
-      <div className="bg-white rounded-2xl w-full max-w-2xl max-h-[85vh] overflow-hidden flex flex-col shadow-2xl animate-fade-in-up">
-        <div className="flex items-center justify-between px-6 py-4 border-b border-[#e8e4d9]">
-          <h2 className="text-[17px] font-semibold text-[#262420]">MCP Servers</h2>
-          <button onClick={onClose} className="p-1.5 text-[#a8a294] hover:bg-[#f0eee5] rounded-lg transition-colors">
-            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M6 18L18 6M6 6l12 12" /></svg>
-          </button>
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-6 bg-[#faf9f5]">
-          {isAdding ? (
-            <form onSubmit={handleAddServer} className="bg-white p-5 rounded-xl border border-[#e8e4d9] shadow-sm">
-              <h3 className="text-[15px] font-semibold mb-4 text-[#262420]">Add New Server</h3>
-              {addingError && <div className="mb-4 p-3 bg-red-50 text-red-600 text-sm rounded-lg border border-red-100">{addingError}</div>}
-              
-              <div className="space-y-4">
-                <div>
-                  <label className="block text-[13px] font-medium text-[#5a5648] mb-1.5">Server Name</label>
-                  <input type="text" value={name} onChange={e => setName(e.target.value)} required placeholder="e.g. github-mcp" className="w-full bg-[#f8f7f3] border border-[#e3dfd1] rounded-lg px-3 py-2 text-[14px] text-[#262420] outline-none focus:border-[#c5b599] transition-colors" />
-                </div>
-                
-                <div>
-                  <label className="block text-[13px] font-medium text-[#5a5648] mb-1.5">Transport Type</label>
-                  <div className="flex gap-4">
-                    <label className="flex items-center gap-2 cursor-pointer">
-                      <input type="radio" checked={transport === 'stdio'} onChange={() => setTransport('stdio')} className="text-[#cc785c] focus:ring-[#cc785c]" />
-                      <span className="text-[14px] text-[#3d3929]">STDIO</span>
-                    </label>
-                    <label className="flex items-center gap-2 cursor-pointer">
-                      <input type="radio" checked={transport === 'http'} onChange={() => setTransport('http')} className="text-[#cc785c] focus:ring-[#cc785c]" />
-                      <span className="text-[14px] text-[#3d3929]">HTTP</span>
-                    </label>
-                    <label className="flex items-center gap-2 cursor-pointer">
-                      <input type="radio" checked={transport === 'sse'} onChange={() => setTransport('sse')} className="text-[#cc785c] focus:ring-[#cc785c]" />
-                      <span className="text-[14px] text-[#3d3929]">SSE</span>
-                    </label>
-                  </div>
-                </div>
-
-                {transport === 'http' || transport === 'sse' ? (
-                  <div className="space-y-4">
-                    <div>
-                      <label className="block text-[13px] font-medium text-[#5a5648] mb-1.5">Server URL</label>
-                      <input type="url" value={url} onChange={e => setUrl(e.target.value)} required placeholder="http://localhost:8000/mcp" className="w-full bg-[#f8f7f3] border border-[#e3dfd1] rounded-lg px-3 py-2 text-[14px] text-[#262420] outline-none focus:border-[#c5b599] transition-colors" />
-                    </div>
-                    <div>
-                      <label className="block text-[13px] font-medium text-[#5a5648] mb-1.5">Headers (JSON)</label>
-                      <textarea value={headersJson} onChange={e => setHeadersJson(e.target.value)} placeholder='{"Authorization": "Bearer YOUR_TOKEN"}' rows={2} className="w-full bg-[#f8f7f3] border border-[#e3dfd1] rounded-lg px-3 py-2 text-[14px] text-[#262420] outline-none focus:border-[#c5b599] transition-colors font-mono" />
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                    <div>
-                      <label className="block text-[13px] font-medium text-[#5a5648] mb-1.5">Command</label>
-                      <input type="text" value={command} onChange={e => setCommand(e.target.value)} required placeholder="e.g. npx, python, node" className="w-full bg-[#f8f7f3] border border-[#e3dfd1] rounded-lg px-3 py-2 text-[14px] text-[#262420] outline-none focus:border-[#c5b599] transition-colors" />
-                    </div>
-                    <div>
-                      <label className="block text-[13px] font-medium text-[#5a5648] mb-1.5">Arguments (comma-separated)</label>
-                      <input type="text" value={args} onChange={e => setArgs(e.target.value)} placeholder="e.g. -y, @modelcontextprotocol/server-github" className="w-full bg-[#f8f7f3] border border-[#e3dfd1] rounded-lg px-3 py-2 text-[14px] text-[#262420] outline-none focus:border-[#c5b599] transition-colors" />
-                    </div>
-                  </>
-                )}
-              </div>
-
-              <div className="mt-6 flex justify-end gap-3">
-                <button type="button" onClick={() => setIsAdding(false)} className="px-4 py-2 text-[13px] font-medium text-[#5a5648] hover:text-[#262420] hover:bg-[#f0eee5] rounded-xl transition-colors">Cancel</button>
-                <button type="submit" disabled={isSubmitting} className="px-4 py-2 bg-[#262420] hover:bg-[#3d3929] text-white text-[13px] font-medium rounded-xl transition-colors disabled:opacity-50">
-                  {isSubmitting ? "Adding..." : "Add Server"}
-                </button>
-              </div>
-            </form>
-          ) : (
-            <>
-              {error && <div className="mb-4 p-4 bg-red-50 text-red-600 text-sm rounded-xl border border-red-100">{error}</div>}
-              
-              {loading ? (
-                <div className="flex justify-center items-center py-12"><div className="w-6 h-6 border-2 border-[#e3dfd1] border-t-[#cc785c] rounded-full animate-spin" /></div>
-              ) : servers.length === 0 ? (
-                <div className="text-center py-12">
-                  <div className="w-12 h-12 mx-auto bg-[#f0eee5] rounded-full flex items-center justify-center mb-4"><svg className="w-6 h-6 text-[#8a8579]" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M5 12h14M12 5l7 7-7 7"/></svg></div>
-                  <h3 className="text-[15px] font-medium text-[#262420] mb-1">No MCP servers</h3>
-                  <p className="text-[13px] text-[#8a8579] mb-5">Connect external tools and APIs using the Model Context Protocol.</p>
-                  <button onClick={() => setIsAdding(true)} className="inline-flex items-center gap-2 px-4 py-2 bg-[#262420] hover:bg-[#3d3929] text-white text-[13px] font-medium rounded-xl transition-colors"><svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4"/></svg>Add Server</button>
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  <div className="flex justify-between items-center mb-4">
-                    <span className="text-[13px] font-medium text-[#8a8579]">{servers.length} Connected {servers.length === 1 ? 'Server' : 'Servers'}</span>
-                    <button onClick={() => setIsAdding(true)} className="flex items-center gap-1.5 text-[13px] font-medium text-[#262420] hover:text-[#cc785c] transition-colors"><svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4"/></svg>Add New</button>
-                  </div>
-                  
-                  {servers.map(server => (
-                    <div key={server.id} className="bg-white border border-[#e8e4d9] rounded-xl p-4 shadow-sm flex flex-col gap-3 transition-shadow hover:shadow-md">
-                      <div className="flex items-start justify-between gap-4">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2.5 mb-1">
-                            <h4 className="text-[15px] font-semibold text-[#262420] truncate">{server.name}</h4>
-                            <span className="px-2 py-0.5 text-[10px] font-bold tracking-wide uppercase bg-[#f0eee5] text-[#5a5648] rounded-md">{server.transport}</span>
-                            <div className={`w-2 h-2 rounded-full ${server.enabled ? 'bg-green-500' : 'bg-gray-300'}`} title={server.enabled ? 'Enabled' : 'Disabled'} />
-                          </div>
-                          <div className="text-[12.5px] text-[#8a8579] truncate font-mono">
-                            {server.transport === 'http' ? server.url : `${server.command} ${(server.args || []).join(' ')}`}
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2 flex-shrink-0">
-                          <button onClick={() => handleTest(server.id)} className="px-3 py-1.5 text-[12px] font-medium text-[#5a5648] bg-[#f8f7f3] hover:bg-[#f0eee5] rounded-lg transition-colors border border-[#e3dfd1]">Test</button>
-                          <button onClick={() => handleToggle(server.id, server.enabled)} className={`px-3 py-1.5 text-[12px] font-medium rounded-lg transition-colors border ${server.enabled ? 'text-amber-700 bg-amber-50 hover:bg-amber-100 border-amber-200' : 'text-green-700 bg-green-50 hover:bg-green-100 border-green-200'}`}>
-                            {server.enabled ? 'Disable' : 'Enable'}
-                          </button>
-                          <button onClick={() => handleDelete(server.id)} className="p-1.5 text-red-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors" title="Delete Server">
-                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" /></svg>
-                          </button>
-                        </div>
-                      </div>
-                      
-                      {testResults[server.id] && (
-                        <div className={`mt-2 p-3 text-[12px] rounded-lg border flex items-start gap-2 ${testResults[server.id].error === "Testing..." ? 'bg-blue-50 border-blue-100 text-blue-700' : testResults[server.id].reachable ? 'bg-green-50 border-green-100 text-green-700' : 'bg-red-50 border-red-100 text-red-700'}`}>
-                          {testResults[server.id].error === "Testing..." ? (
-                            <svg className="w-4 h-4 animate-spin flex-shrink-0" fill="none" viewBox="0 0 24 24"><circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle><path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
-                          ) : testResults[server.id].reachable ? (
-                            <svg className="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" /></svg>
-                          ) : (
-                            <svg className="w-4 h-4 flex-shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
-                          )}
-                          <span className="break-all font-mono">
-                            {testResults[server.id].error === "Testing..." ? "Testing connection..." : testResults[server.id].reachable ? "Connection successful! Tools loaded." : testResults[server.id].error || "Failed to connect"}
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </>
-          )}
-        </div>
-      </div>
-    </div>
-  );
+  if (checking)
+    return (
+      <main
+        className="grid min-h-dvh place-items-center bg-stone-50 text-stone-800"
+        role="status"
+      >
+        Verifying session…
+      </main>
+    );
+  if (!email) return <AuthScreen onAuthSuccess={setEmail} />;
+  return <Workspace key={email} email={email} signOut={() => setEmail(null)} />;
 }
 
-// ── Main component ─────────────────────────────────────────────
-export default function Home() {
+function Workspace({ email, signOut }: { email: string; signOut: () => void }) {
+  const [notice, setNotice] = useState("");
+  const [older, setOlder] = useState<number | null>(null);
+  const epoch = useRef(0);
+  const historyVersion = useRef(0);
   const [input, setInput] = useState("");
   const [messages, setMessages] = useState<Message[]>([]);
   const [sessions, setSessions] = useState<Session[]>([]);
-  const [sessionId, setSessionId] = useState(() => crypto.randomUUID());
+  const [sessionId, setSessionId] = useState<string>(() => crypto.randomUUID());
   const [files, setFiles] = useState<File[]>([]);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [showMCPSettings, setShowMCPSettings] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [isStreaming, setIsStreaming] = useState(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
   const [processingStatus, setProcessingStatus] = useState<string | null>(null);
-  const [token, setToken] = useState<string | null>(null);
-  const [email, setEmail] = useState<string | null>(null);
-
-  useEffect(() => {
-    const savedToken = localStorage.getItem("aroma_token");
-    const savedEmail = localStorage.getItem("aroma_email");
-    if (savedToken && savedEmail) {
-      setToken(savedToken);
-      setEmail(savedEmail);
-      axios.defaults.headers.common["Authorization"] = `Bearer ${savedToken}`;
+  async function handleLogout() {
+    newChat();
+    try {
+      await api.post("/auth/logout");
+    } catch {
+      alert(
+        "Server logout could not be confirmed. Clear site cookies before sharing this device.",
+      );
+    } finally {
+      signOut();
     }
-  }, []);
-
-  const handleAuthSuccess = (newToken: string, newEmail: string) => {
-    localStorage.setItem("aroma_token", newToken);
-    localStorage.setItem("aroma_email", newEmail);
-    axios.defaults.headers.common["Authorization"] = `Bearer ${newToken}`;
-    setToken(newToken);
-    setEmail(newEmail);
-  };
-
-  const handleLogout = () => {
-    localStorage.removeItem("aroma_token");
-    localStorage.removeItem("aroma_email");
-    delete axios.defaults.headers.common["Authorization"];
-    setToken(null);
-    setEmail(null);
-    setMessages([]);
-    setSessions([]);
-  };
+  }
   const [recording, setRecording] = useState(false);
   const [voiceConnecting, setVoiceConnecting] = useState(false);
+  const [voiceMode, setVoiceMode] = useState<"chat" | "voice">("chat");
+  const voiceModeRef = useRef<"chat" | "voice">("chat");
   const [searchQuery, setSearchQuery] = useState("");
   const [isDragging, setIsDragging] = useState(false);
   const dragCounter = useRef(0);
@@ -1175,48 +954,59 @@ export default function Home() {
   // ── Realtime voice pipeline refs (WS + AudioWorklet + PCM playback) ──
   const voiceWsRef = useRef<WebSocket | null>(null);
   const voiceAudioContextRef = useRef<AudioContext | null>(null);
+  const voiceMicSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const voiceWorkletNodeRef = useRef<AudioWorkletNode | null>(null);
+  const voiceSilentGainRef = useRef<GainNode | null>(null);
   const voiceMicStreamRef = useRef<MediaStream | null>(null);
-  // const voicePlayerRef = useRef<PCMPlayer | null>(null);
+  const voicePlayerRef = useRef<PCMPlayer | null>(null);
   const voiceAiMessageIdRef = useRef<string | null>(null);
+  const voiceCaptureRef = useRef<(() => void) | null>(null);
 
+  const paging = useRef(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mainAreaRef = useRef<HTMLDivElement | null>(null);
 
   const objectURLsRef = useRef<string[]>([]);
 
   useEffect(() => {
+    if (paging.current) {
+      paging.current = false;
+      return;
+    }
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, loading]);
 
-  useEffect(() => {
-    if (!token) return;
-    axios.get(`${API}/sessions`).then((res) => {
-      if (Array.isArray(res.data)) {
-        const sorted = res.data.sort(
-          (a: any, b: any) =>
-            new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
-        );
-        setSessions(sorted);
-      }
-    });
-  }, [token]);
-
-  useEffect(() => {
-    return () => {
-      objectURLsRef.current.forEach((url) => URL.revokeObjectURL(url));
-    };
+  const refreshHistory = useCallback(async () => {
+    const version = ++historyVersion.current;
+    try {
+      const res = await api.get<Session[]>("/sessions");
+      if (historyVersion.current === version) setSessions(res.data);
+    } catch {
+      setNotice("Could not refresh conversations.");
+    }
   }, []);
-
-  // Clean up any live voice session if the component unmounts mid-call
-  useEffect(() => {
-    return () => {
-      stopVoiceSession();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  function addFiles(next: File[]) {
+    const all = [...files, ...next];
+    if (
+      all.length > 5 ||
+      all.reduce((n, f) => n + f.size, 0) > 30 * 1024 ** 2 ||
+      all.some(
+        (f) =>
+          !/[.](pdf|txt|docx)$/i.test(f.name) ||
+          !f.size ||
+          f.size > (/\.txt$/i.test(f.name) ? 1000000 : 10 * 1024 ** 2),
+      )
+    ) {
+      setNotice(
+        "Choose up to 5 PDF, TXT or DOCX files. Limit 10 MB each, 1 MB for TXT and 30 MB total.",
+      );
+      return;
+    }
+    setNotice("");
+    setFiles(all);
+  }
 
   const handleDragEnter = useCallback((e: React.DragEvent) => {
     e.preventDefault();
@@ -1238,47 +1028,99 @@ export default function Home() {
     e.stopPropagation();
   }, []);
 
-  const handleDrop = useCallback((e: React.DragEvent) => {
+  function handleDrop(e: React.DragEvent) {
     e.preventDefault();
-    e.stopPropagation();
     setIsDragging(false);
     dragCounter.current = 0;
+    addFiles(Array.from(e.dataTransfer.files));
+  }
 
-    const dropped = Array.from(e.dataTransfer.files);
-    if (dropped.length === 0) return;
-
-    const allowed = [
-      "application/pdf",
-      "image/png",
-      "image/jpeg",
-      "image/gif",
-      "image/webp",
-    ];
-    
-    const validFiles = dropped.filter((f) => allowed.includes(f.type));
-    if (validFiles.length > 0) {
-      setFiles((prev) => [...prev, ...validFiles]);
-      inputRef.current?.focus();
-    } else {
-      alert("Only PDF and image files are supported.");
+  async function loadSession(id: string, before?: number) {
+    if (!before) newChat();
+    const current = epoch.current;
+    try {
+      const { data } = await api.get<StoredMessage[]>(
+        "/messages/" + encodeURIComponent(id),
+        { params: { before } },
+      );
+      if (epoch.current !== current) return;
+      const items = data.map((m) => ({ ...m, id: String(m.id) }));
+      paging.current = Boolean(before);
+      setMessages((prev) => (before ? [...items, ...prev] : items));
+      setOlder(data.length === 50 ? data[0].id : null);
+      setSessionId(id);
+      setSidebarOpen(false);
+    } catch (error) {
+      if (epoch.current === current) setNotice(errorText(error));
     }
+  }
+
+  async function clearHistory() {
+    if (
+      !confirm(
+        "Permanently delete all your conversations and uploaded documents? Saved memory is separate.",
+      )
+    )
+      return;
+    newChat();
+    try {
+      await api.delete("/sessions");
+      historyVersion.current++;
+      setSessions([]);
+    } catch (error) {
+      setNotice(errorText(error));
+    }
+  }
+
+  async function manageMemory() {
+    try {
+      const { data } = await api.get<{ memories: string[] }>("/memory");
+      if (!data.memories.length) {
+        setNotice("No saved memories.");
+        return;
+      }
+      if (
+        confirm(
+          data.memories.join("\n") +
+            "\n\nClear these saved memories? Chat history is separate.",
+        )
+      ) {
+        await api.delete("/memory");
+        setNotice("Saved memory cleared.");
+      }
+    } catch (error) {
+      setNotice(errorText(error));
+    }
+  }
+
+  const stopGeneration = useCallback(() => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    setMessages((prev) => prev.filter((m) => m.content || m.role === "user"));
+    setIsStreaming(false);
+    setLoading(false);
+
+    if (
+      voiceWsRef.current &&
+      voiceWsRef.current.readyState === WebSocket.OPEN
+    ) {
+      try {
+        voiceWsRef.current.send(JSON.stringify({ type: "cancel_turn" }));
+      } catch {}
+    }
+    voicePlayerRef.current?.reset();
   }, []);
 
-  const loadSession = async (id: string) => {
-    const res = await axios.get(`${API}/messages/${id}`);
-    setMessages(
-      res.data.map((m: any) => ({
-        role: m.role,
-        content: m.content,
-        id: generateId(),
-      })),
-    );
-    setSessionId(id);
-    setSidebarOpen(false);
-  };
-
   const newChat = () => {
-    stopVoiceSession();
+    epoch.current++;
+    stopGeneration();
+    destroyVoiceSession();
+    setNotice("");
+    setInput("");
+    setOlder(null);
+    setProcessingStatus(null);
     objectURLsRef.current.forEach((url) => URL.revokeObjectURL(url));
     objectURLsRef.current = [];
     setSessionId(crypto.randomUUID());
@@ -1289,9 +1131,19 @@ export default function Home() {
   };
 
   // ── Handle a single JSON event coming from /ws/voice ──────────
-  const handleVoiceServerMessage = useCallback((msg: any) => {
+  const handleVoiceServerMessage = useCallback((msg: VoiceEvent) => {
     switch (msg.type) {
+      case "turn_cancelled": {
+        setMessages((prev) =>
+          prev.filter((m) => m.role === "user" || m.content),
+        );
+        voicePlayerRef.current?.reset();
+        voiceAiMessageIdRef.current = null;
+        break;
+      }
       case "user_transcript": {
+        // Stop any old speech playback immediately when user speaks (barge-in)
+        voicePlayerRef.current?.reset();
         // Live transcript for what the user just said, plus a fresh
         // empty AI bubble that llm_token events will stream into.
         const aiId = generateId();
@@ -1336,14 +1188,10 @@ export default function Home() {
         voiceAiMessageIdRef.current = null;
         break;
       case "error":
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: "ai",
-            content: `⚠️ ${msg.message || "Voice pipeline error."}`,
-            id: generateId(),
-          },
-        ]);
+        setNotice(msg.message || "Voice interrupted. Try again.");
+        setMessages((prev) =>
+          prev.filter((m) => m.role === "user" || m.content),
+        );
         voiceAiMessageIdRef.current = null;
         break;
       default:
@@ -1351,55 +1199,25 @@ export default function Home() {
     }
   }, []);
 
-  const restartMicrophone = async () => {
-    const ws = voiceWsRef.current;
-    if (!ws) return;
-
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: true,
-      },
-    });
-
-    voiceMicStreamRef.current = stream;
-
-    const audioContext = voiceAudioContextRef.current!;
-    await audioContext.resume();
-
-    const source = audioContext.createMediaStreamSource(stream);
-
-    const workletNode = new AudioWorkletNode(audioContext, "pcm-processor");
-
-    voiceWorkletNodeRef.current = workletNode;
-
-    workletNode.port.onmessage = (e: MessageEvent<ArrayBuffer>) => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(e.data);
-      }
-    };
-
-    source.connect(workletNode);
-
-    setRecording(true);
-  };
-  // ── Start a realtime voice session over /ws/voice ─────────────
   const startVoiceSession = async () => {
     if (voiceConnecting) return;
-
-    // WebSocket already exists -> just restart the microphone
-    if (
-      voiceWsRef.current &&
-      voiceWsRef.current.readyState === WebSocket.OPEN
-    ) {
-      await restartMicrophone();
-      return;
-    }
-
+    const current = epoch.current;
     setVoiceConnecting(true);
-
     try {
+      // Create and resume AudioContext synchronously inside the click gesture
+      // so Safari/strict browsers keep capture and playback unlocked.
+      const AudioContextCtor = window.AudioContext;
+      const audioContext: AudioContext = new AudioContextCtor();
+      voiceAudioContextRef.current = audioContext;
+      if (audioContext.state === "suspended") {
+        audioContext.resume().catch(() => {});
+      }
+
+      await api.get("/auth/me");
+      if (current !== epoch.current) {
+        cleanupVoiceResources();
+        return;
+      }
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
@@ -1407,12 +1225,16 @@ export default function Home() {
           noiseSuppression: true,
         },
       });
+      if (current !== epoch.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        cleanupVoiceResources();
+        return;
+      }
       voiceMicStreamRef.current = stream;
 
-      const AudioContextCtor =
-        window.AudioContext || (window as any).webkitAudioContext;
-      const audioContext: AudioContext = new AudioContextCtor();
-      voiceAudioContextRef.current = audioContext;
+      if (audioContext.state === "suspended") {
+        await audioContext.resume().catch(() => {});
+      }
 
       const workletBlob = new Blob([PCM_WORKLET_CODE], {
         type: "application/javascript",
@@ -1421,12 +1243,16 @@ export default function Home() {
       await audioContext.audioWorklet.addModule(workletURL);
       URL.revokeObjectURL(workletURL);
 
-      // voicePlayerRef.current = new PCMPlayer(audioContext, 16000);
+      if (current !== epoch.current) {
+        cleanupVoiceResources();
+        return;
+      }
+      voicePlayerRef.current = new PCMPlayer(audioContext, 16000);
 
       const params = new URLSearchParams({
         session_id: sessionId,
         thread_id: "default",
-        ...(token && { token }),
+        response_mode: voiceMode,
       });
       // if (file) {
       //   // no-op placeholder: file_id is only known after /upload finishes,
@@ -1437,40 +1263,59 @@ export default function Home() {
       ws.binaryType = "arraybuffer";
       voiceWsRef.current = ws;
 
-      ws.onopen = () => {
-        console.log("WS OPEN");
+      const startCapture = () => {
+        if (voiceWsRef.current !== ws) return;
+        stream.getAudioTracks().forEach((track) => (track.enabled = true));
+
+        if (audioContext.state === "suspended") {
+          audioContext.resume().catch(() => {});
+        }
+        if (voiceMicSourceRef.current) {
+          setRecording(true);
+          return;
+        }
         const source = audioContext.createMediaStreamSource(stream);
         const workletNode = new AudioWorkletNode(audioContext, "pcm-processor");
+        // Route through a muted GainNode to destination so WebKit/Safari pulls process()
+        // and retains the graph without playing mic input through speakers.
+        const silentGain = audioContext.createGain();
+        silentGain.gain.value = 0;
+
+        voiceMicSourceRef.current = source;
         voiceWorkletNodeRef.current = workletNode;
+        voiceSilentGainRef.current = silentGain;
 
         workletNode.port.onmessage = (e: MessageEvent<ArrayBuffer>) => {
-          console.log("Sending PCM", e.data.byteLength);
-
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(e.data);
           }
         };
 
         source.connect(workletNode);
+        workletNode.connect(silentGain);
+        silentGain.connect(audioContext.destination);
         setVoiceConnecting(false);
         setRecording(true);
       };
+      voiceCaptureRef.current = startCapture;
 
       ws.onmessage = (event) => {
+        if (voiceWsRef.current !== ws) return;
         if (typeof event.data === "string") {
           try {
             const msg = JSON.parse(event.data);
-            handleVoiceServerMessage(msg);
+            if (msg.type === "ready") startCapture();
+            else handleVoiceServerMessage(msg);
           } catch {
             // ignore malformed control frames
           }
+        } else if (event.data instanceof ArrayBuffer && voiceModeRef.current === "voice") {
+          voicePlayerRef.current?.playChunk(event.data);
         }
-        //  else if (event.data instanceof ArrayBuffer) {
-        //   // voicePlayerRef.current?.playChunk(event.data);
-        // }
       };
 
       ws.onerror = () => {
+        if (voiceWsRef.current !== ws) return;
         console.error("WebSocket Error");
         setMessages((prev) => [
           ...prev,
@@ -1484,13 +1329,20 @@ export default function Home() {
       };
 
       ws.onclose = (e) => {
-        console.log("WS CLOSED", e.code, e.reason);
+        if (voiceWsRef.current !== ws) return;
+        if (e.code !== 1000)
+          setNotice("Voice ended. Start voice again to reconnect.");
+        void refreshHistory();
 
         destroyVoiceSession();
       };
     } catch (err) {
-      console.error("Voice session failed to start:", err);
-      alert("Microphone access is required for voice input.");
+      if (current !== epoch.current) return;
+      setNotice(
+        err instanceof DOMException
+          ? "Check microphone permission and try again."
+          : errorText(err),
+      );
       cleanupVoiceResources();
       setVoiceConnecting(false);
     }
@@ -1499,14 +1351,21 @@ export default function Home() {
   // Release mic/audio resources without necessarily closing the socket
   // (used both from stopVoiceSession and from ws.onclose).
   const cleanupVoiceResources = () => {
+    voiceMicSourceRef.current?.disconnect();
+    voiceMicSourceRef.current = null;
+
     voiceWorkletNodeRef.current?.port.close();
     voiceWorkletNodeRef.current?.disconnect();
     voiceWorkletNodeRef.current = null;
 
+    voiceSilentGainRef.current?.disconnect();
+    voiceSilentGainRef.current = null;
+
     voiceMicStreamRef.current?.getTracks().forEach((t) => t.stop());
     voiceMicStreamRef.current = null;
 
-    // voicePlayerRef.current = null;
+    voicePlayerRef.current?.reset();
+    voicePlayerRef.current = null;
 
     if (voiceAudioContextRef.current) {
       voiceAudioContextRef.current.close().catch(() => {});
@@ -1514,6 +1373,8 @@ export default function Home() {
     }
 
     voiceWsRef.current = null;
+    voiceAiMessageIdRef.current = null;
+    setMessages((prev) => prev.filter((m) => m.role === "user" || m.content));
   };
 
   const destroyVoiceSession = () => {
@@ -1527,206 +1388,142 @@ export default function Home() {
 
     setRecording(false);
     setVoiceConnecting(false);
+    voiceCaptureRef.current = null;
   };
-  // ── Stop the realtime voice session ────────────────────────────
-  const stopVoiceSession = () => {
-    // Stop microphone only
+
+  const pauseVoiceCapture = () => {
+    voiceMicStreamRef.current?.getAudioTracks().forEach((track) => (track.enabled = false));
+    voiceMicSourceRef.current?.disconnect();
+    voiceMicSourceRef.current = null;
     voiceWorkletNodeRef.current?.disconnect();
-    voiceWorkletNodeRef.current?.port.close();
     voiceWorkletNodeRef.current = null;
-
-    voiceMicStreamRef.current?.getTracks().forEach((track) => track.stop());
-    voiceMicStreamRef.current = null;
-
+    voiceSilentGainRef.current?.disconnect();
+    voiceSilentGainRef.current = null;
     setRecording(false);
+    if (voiceWsRef.current?.readyState === WebSocket.OPEN) {
+      voiceWsRef.current.send(JSON.stringify({ type: "end_of_audio" }));
+    }
+  };
+  const release = useEffectEvent(() => {
+    epoch.current++;
+    abortControllerRef.current?.abort();
+    objectURLsRef.current.forEach((url) => URL.revokeObjectURL(url));
+    destroyVoiceSession();
+  });
+  useEffect(() => {
+    const controller = new AbortController();
+    const version = ++historyVersion.current;
+    api
+      .get<Session[]>("/sessions", { signal: controller.signal })
+      .then(({ data }) => {
+        if (version === historyVersion.current) setSessions(data);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted)
+          setNotice("Could not load conversations.");
+      });
+    return () => {
+      controller.abort();
+      release();
+    };
+  }, []);
+  const stopVoiceSession = () => {
+    destroyVoiceSession();
+    void refreshHistory();
   };
 
-  const sendMessage = useCallback(
-    async (overrideInput?: string) => {
-      const text = overrideInput ?? input;
-      if (!text.trim() && files.length === 0) return;
-
-      const currentFiles = [...files];
-
-      let fileObjectURLs: string[] = [];
-      if (currentFiles.length > 0) {
-        fileObjectURLs = currentFiles.map((f) => URL.createObjectURL(f));
-        objectURLsRef.current.push(...fileObjectURLs);
+  async function sendMessage(override?: string, regenerate = false) {
+    const text = (override ?? input).trim();
+    const selected = regenerate ? [] : files;
+    if (
+      (!text && !selected.length) ||
+      loading ||
+      isStreaming ||
+      recording ||
+      voiceConnecting
+    )
+      return;
+    epoch.current++;
+    const controller = new AbortController();
+    const { signal } = controller;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = controller;
+    const previous = messages;
+    const prompt = text || "Summarize document";
+    const id = generateId();
+    setLoading(true);
+    setNotice("");
+    setProcessingStatus("Preparing your question");
+    try {
+      const file_id = selected.length
+        ? await uploadFiles(selected, sessionId, signal, setProcessingStatus)
+        : undefined;
+      signal.throwIfAborted();
+      const user: Message = {
+        role: "user",
+        content: prompt,
+        id: generateId(),
+        attachedFiles: selected.map((file) => {
+          const mime = file.name.toLowerCase().endsWith(".txt")
+            ? "text/plain"
+            : file.name.toLowerCase().endsWith(".pdf")
+              ? "application/pdf"
+              : "application/octet-stream";
+          const url = URL.createObjectURL(file.slice(0, file.size, mime));
+          objectURLsRef.current.push(url);
+          return { url, name: file.name, type: file.type, size: file.size };
+        }),
+      };
+      setMessages([
+        ...(regenerate ? previous.slice(0, -1) : [...previous, user]),
+        { role: "ai", content: "", id },
+      ]);
+      if (!regenerate) {
+        setInput("");
+        setFiles([]);
       }
-
-      const newMessages: Message[] = [];
-
-      if (currentFiles.length > 0 || text.trim()) {
-        newMessages.push({
-          role: "user",
-          content: text.trim(),
-          id: generateId(),
-          attachedFiles: currentFiles.length > 0
-            ? currentFiles.map((f, i) => ({
-                name: f.name,
-                size: f.size,
-                type: f.type,
-                url: fileObjectURLs[i],
-              }))
-            : undefined,
-        });
-      }
-
-      setMessages((prev) => [...prev, ...newMessages]);
-      setInput("");
-      setFiles([]);
-      if (fileInputRef.current) fileInputRef.current.value = "";
-      setLoading(true);
-
-      let uploadRes: any = null;
-
-      try {
-        if (currentFiles.length > 0) {
-          setProcessingStatus("Uploading PDF...");
-          const fd = new FormData();
-          currentFiles.forEach((f) => fd.append("files", f));
-          fd.append("session_id", sessionId);
-          uploadRes = await axios.post(`${API}/upload`, fd);
-          
-          setProcessingStatus("Queued for processing...");
-          // Poll for completion since the backend now processes PDFs asynchronously via RabbitMQ
-          const uploadedFileIds = uploadRes.data.files
-            .filter((f: any) => !f.duplicate)
-            .map((f: any) => f.file_id);
-
-          if (uploadedFileIds.length > 0) {
-            let allProcessed = false;
-            let pollAttempts = 0;
-            const MAX_POLL_ATTEMPTS = 60; // ~90 seconds max wait
-            while (!allProcessed && pollAttempts < MAX_POLL_ATTEMPTS) {
-              pollAttempts++;
-              await new Promise((resolve) => setTimeout(resolve, 1500));
-              try {
-                const statusRes = await axios.get(`${API}/upload/status/session/${sessionId}`);
-                const docs = statusRes.data.documents || [];
-                const relevantDocs = docs.filter((d: any) => uploadedFileIds.includes(d.file_id));
-                
-                // Show dynamic status from DB
-                const activeDoc = relevantDocs.find((d: any) => d.status !== "COMPLETED" && d.status !== "FAILED");
-                if (activeDoc) {
-                  if (activeDoc.status === "QUEUED") {
-                    setProcessingStatus("Queued in RabbitMQ...");
-                  } else if (activeDoc.status === "PROCESSING") {
-                    setProcessingStatus("Extracting & Chunking PDF...");
-                  } else {
-                    setProcessingStatus(`Status: ${activeDoc.status.toLowerCase()}...`);
-                  }
-                } else if (relevantDocs.length > 0) {
-                  const lastDoc = relevantDocs[relevantDocs.length - 1];
-                  if (lastDoc.status === "COMPLETED") {
-                    setProcessingStatus("Embedding & Indexing complete!");
-                  } else {
-                    setProcessingStatus(`Status: ${lastDoc.status.toLowerCase()}...`);
-                  }
-                }
-
-                // Only consider processed if we got data back and all relevant docs are in a terminal state
-                if (relevantDocs.length === uploadedFileIds.length) {
-                  allProcessed = relevantDocs.every((d: any) => 
-                    d.status === "COMPLETED" || d.status === "FAILED"
-                  );
-                }
-              } catch (e) {
-                console.error("Failed to poll status:", e);
-                // Keep trying
-              }
-            }
-            if (!allProcessed) {
-              console.warn("Document processing timed out after", MAX_POLL_ATTEMPTS, "attempts");
-            }
-          }
-        }
-        setProcessingStatus("Thinking");
-
-        // Add an empty AI message bubble that we fill in as chunks arrive
-        const aiMessageId = generateId();
-        setMessages((prev) => [
-          ...prev,
-          { role: "ai", content: "", id: aiMessageId, status: "Thinking" },
-        ]);
-        setLoading(false); // swap "thinking" bubble for the live-typing one
-
-        // Use the first uploaded file_id for targeted RAG retrieval
-        const activeFileId = currentFiles.length > 0
-          ? (uploadRes?.data?.files?.find((f: any) => !f.duplicate)?.file_id || null)
-          : null;
-
-        const res = await fetch(`${API}/chat/stream`, {
-          method: "POST",
-          headers: { 
-            "Content-Type": "application/json",
-            ...(token && { "Authorization": `Bearer ${token}` }),
-          },
-          body: JSON.stringify({
-            message: text || "Summarize document",
-            session_id: sessionId,
-            ...(activeFileId && { file_id: activeFileId }),
-          }),
-        });
-
-        if (!res.body) throw new Error("No response body");
-
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          const chunkText = decoder.decode(value, { stream: true });
-
-          // Extract status updates: [STATUS: message]
-          let cleanChunk = chunkText;
-          const statusRegex = /\[STATUS:\s*([^\]]+)\]/g;
-          let match;
-          let newStatus = "";
-          while ((match = statusRegex.exec(chunkText)) !== null) {
-            newStatus = match[1];
-            cleanChunk = cleanChunk.replace(match[0], "");
-          }
-
+      setLoading(false);
+      setIsStreaming(true);
+      await streamChat(
+        { message: prompt, session_id: sessionId, file_id, regenerate },
+        signal,
+        (event) => {
+          if (signal.aborted) return;
           setMessages((prev) =>
             prev.map((m) =>
-              m.id === aiMessageId
-                ? {
-                    ...m,
-                    content: m.content + cleanChunk,
-                    status: newStatus ? newStatus : m.status,
-                  }
-                : m,
+              m.id !== id
+                ? m
+                : event.type === "text"
+                  ? { ...m, content: m.content + event.text }
+                  : { ...m, status: event.text },
             ),
           );
+        },
+      );
+    } catch (error) {
+      if (!signal.aborted) {
+        setNotice(errorText(error));
+        setMessages(previous);
+        if (!regenerate) {
+          setInput((current) => current || text);
+          setFiles(selected);
         }
-      } catch {
-        setMessages((prev) => [
-          ...prev,
-          {
-            role: "ai",
-            content: "⚠️ Something went wrong. Please try again.",
-            id: generateId(),
-          },
-        ]);
-      } finally {
-        setLoading(false);
       }
-    },
-    [input, files, sessionId],
-  );
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        setLoading(false);
+        setIsStreaming(false);
+        void refreshHistory();
+      }
+    }
+  }
 
-  const regenerateLast = useCallback(() => {
-    const lastUser = [...messages].reverse().find((m) => m.role === "user");
-    if (!lastUser) return;
-    setMessages((prev) => {
-      const idx = prev.map((m) => m.role).lastIndexOf("ai");
-      return idx >= 0 ? prev.slice(0, idx) : prev;
-    });
-    sendMessage(lastUser.content);
-  }, [messages, sendMessage]);
+  function regenerateLast() {
+    const last = messages.at(-2);
+    if (last?.role === "user")
+      void sendMessage(last.content.replace(/^🎤 /, ""), true);
+  }
 
   const filteredSessions = sessions.filter((s) =>
     (s.title || "").toLowerCase().includes(searchQuery.toLowerCase()),
@@ -1741,16 +1538,12 @@ export default function Home() {
       .join("\n\n");
   };
 
-  if (!token) {
-    return <AuthScreen onAuthSuccess={handleAuthSuccess} />;
-  }
-
   return (
     <>
       <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700&family=Geist+Mono:wght@400;500&display=swap');
-        * { font-family: 'Geist', system-ui, sans-serif; }
-        code, pre { font-family: 'Geist Mono', monospace; }
+
+        * { font-family: var(--font-geist-sans), system-ui, sans-serif; }
+        code, pre { font-family: var(--font-geist-mono), monospace; }
 
         @keyframes dot-pulse {
           0%, 100% { opacity: 0.25; transform: scale(0.75); }
@@ -1815,13 +1608,15 @@ export default function Home() {
       `}</style>
 
       <div
-        className="relative flex h-screen bg-[#f5f4ee] text-[#3d3929] overflow-hidden"
+        className="relative flex h-dvh bg-[#f5f4ee] text-[#3d3929] overflow-hidden"
         onDragEnter={handleDragEnter}
         onDragLeave={handleDragLeave}
         onDragOver={handleDragOver}
         onDrop={handleDrop}
       >
-        {showMCPSettings && <MCPSettingsModal onClose={() => setShowMCPSettings(false)} />}
+        {showMCPSettings && (
+          <MCPSettingsModal onClose={() => setShowMCPSettings(false)} />
+        )}
         {isDragging && <DragOverlay />}
 
         {sidebarOpen && (
@@ -1833,92 +1628,35 @@ export default function Home() {
 
         {/* ── Left nav ── */}
         <aside
+          onKeyDown={(event) => {
+            if (event.key === "Escape") setSidebarOpen(false);
+          }}
           className={`fixed lg:static inset-y-0 left-0 z-40 w-[230px] bg-[#efece1] border-r border-[#e3dfd1]
             flex flex-col transition-transform duration-300 ease-in-out
-            ${sidebarOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"}`}
+            ${sidebarOpen ? "translate-x-0" : "invisible lg:visible -translate-x-full lg:translate-x-0"}`}
         >
           <div className="flex items-center gap-2.5 px-4 pt-5 pb-4">
-            <div className="w-8 h-8 rounded-xl bg-[#cc785c] flex items-center justify-center shadow-sm">
+            <div className="w-8 h-8 rounded-xl bg-[#9e4a31] flex items-center justify-center shadow-sm">
               <span className="text-[13px] font-black text-white">A</span>
             </div>
+            <button
+              className="lg:hidden"
+              onClick={() => setSidebarOpen(false)}
+              aria-label="Close navigation"
+            >
+              ×
+            </button>
             <span className="font-semibold text-[#262420] text-[15px] tracking-tight">
               Aroma AI
             </span>
           </div>
 
           <nav className="flex-1 overflow-y-auto px-3 space-y-1">
+            <NavItem label="New chat" icon={<span>+</span>} onClick={newChat} />
             <NavItem
-              active
-              label="AI Chat Helper"
-              icon={
-                <svg
-                  className="w-4 h-4"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={1.8}
-                    d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z"
-                  />
-                </svg>
-              }
-            />
-            <NavItem
-              label="Templates"
-              icon={
-                <svg
-                  className="w-4 h-4"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={1.8}
-                    d="M9 17V7m0 10a2 2 0 01-2 2H5a2 2 0 01-2-2V7a2 2 0 012-2h2a2 2 0 012 2m0 10a2 2 0 002 2h2a2 2 0 002-2M9 7a2 2 0 012-2h2a2 2 0 012 2m0 10V7m0 10a2 2 0 002 2h2a2 2 0 002-2V7a2 2 0 00-2-2h-2a2 2 0 00-2 2"
-                  />
-                </svg>
-              }
-            />
-            <NavItem
-              label="My Projects"
-              icon={
-                <svg
-                  className="w-4 h-4"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={1.8}
-                    d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"
-                  />
-                </svg>
-              }
-            />
-            <NavItem
-              label="Statistics"
-              icon={
-                <svg
-                  className="w-4 h-4"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={1.8}
-                    d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"
-                  />
-                </svg>
-              }
+              label="Saved memory"
+              icon={<span>◎</span>}
+              onClick={manageMemory}
             />
             <NavItem
               label="MCP Servers"
@@ -1939,54 +1677,48 @@ export default function Home() {
                 </svg>
               }
             />
-            <NavItem
-              label="Settings"
-              icon={
-                <svg
-                  className="w-4 h-4"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={1.8}
-                    d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"
-                  />
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={1.8}
-                    d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
-                  />
-                </svg>
-              }
-            />
-            <NavItem
-              label="Updates & FAQ"
-              icon={
-                <svg
-                  className="w-4 h-4"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={1.8}
-                    d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-                  />
-                </svg>
-              }
-            />
+            <div className="xl:hidden pt-4">
+              <h2 className="font-semibold text-sm mb-2">History</h2>
+              <input
+                aria-label="Search history"
+                placeholder="Search history"
+                className="w-full p-2 mb-2 bg-white rounded text-sm"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+              {filteredSessions.map((item) => (
+                <HistoryItem
+                  key={item.id}
+                  session={item}
+                  active={item.id === sessionId}
+                  onClick={() => loadSession(item.id)}
+                />
+              ))}
+              {!filteredSessions.length && (
+                <p className="text-sm">No conversations found</p>
+              )}
+              <button className="p-2 text-sm" onClick={clearHistory}>
+                Clear history
+              </button>
+            </div>
           </nav>
 
-          <div className="px-4 py-3 border-t border-[#e3dfd1]">
-            <button 
+          <div className="px-4 py-3 border-t border-[#e3dfd1] flex items-center justify-between">
+            <div className="truncate max-w-[140px]">
+              <p className="text-[10px] font-bold text-[#676152] uppercase tracking-wider">
+                Account
+              </p>
+              <p
+                className="text-[12px] text-[#3d3929] truncate font-medium"
+                title={email || ""}
+              >
+                {email || "Signed In"}
+              </p>
+            </div>
+            <button
               onClick={handleLogout}
-              className="flex items-center gap-2 text-[12.5px] text-[#a8a294] hover:text-[#3d3929] transition-colors cursor-pointer"
+              title="Log out"
+              className="flex items-center gap-1.5 text-[12px] text-[#696458] hover:text-[#de3b3b] transition-colors cursor-pointer px-2 py-1 rounded-lg hover:bg-[#f3eee0]"
             >
               <svg
                 className="w-4 h-4"
@@ -2001,7 +1733,7 @@ export default function Home() {
                   d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"
                 />
               </svg>
-              Log out
+              <span>Log out</span>
             </button>
           </div>
         </aside>
@@ -2015,7 +1747,8 @@ export default function Home() {
           <header className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-[#e3dfd1] bg-white flex-shrink-0">
             <div className="flex items-center gap-3 min-w-0">
               <button
-                className="lg:hidden p-1.5 rounded-lg hover:bg-[#f0eee5] text-[#a8a294] hover:text-[#3d3929] transition-colors"
+                className="lg:hidden p-1.5 rounded-lg hover:bg-[#f0eee5] text-[#696458] hover:text-[#3d3929] transition-colors"
+                aria-label="Open navigation"
                 onClick={() => setSidebarOpen(true)}
               >
                 <svg
@@ -2039,9 +1772,9 @@ export default function Home() {
             </div>
 
             <div className="flex items-center gap-2.5 flex-1 max-w-md">
-              <div className="search-input relative flex-1 hidden sm:flex items-center bg-[#f0eee5] border border-transparent rounded-xl px-3 py-2">
+              <div className="search-input relative flex-1 hidden xl:flex items-center bg-[#f0eee5] border border-transparent rounded-xl px-3 py-2">
                 <svg
-                  className="w-3.5 h-3.5 text-[#a8a294] flex-shrink-0"
+                  className="w-3.5 h-3.5 text-[#696458] flex-shrink-0"
                   fill="none"
                   stroke="currentColor"
                   viewBox="0 0 24 24"
@@ -2055,10 +1788,11 @@ export default function Home() {
                 </svg>
                 <input
                   type="text"
+                  aria-label="Search history"
                   placeholder="Search…"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  className="search-field w-full bg-transparent outline-none text-[12.5px] text-[#3d3929] placeholder:text-[#a8a294] ml-2"
+                  className="search-field w-full bg-transparent outline-none text-[12.5px] text-[#3d3929] placeholder:text-[#696458] ml-2"
                 />
               </div>
             </div>
@@ -2067,7 +1801,7 @@ export default function Home() {
               <button
                 onClick={() => fileInputRef.current?.click()}
                 title="Upload file"
-                className="w-9 h-9 flex items-center justify-center rounded-xl text-[#a8a294] hover:text-[#3d3929] hover:bg-[#f0eee5] transition-colors duration-150"
+                className="w-9 h-9 flex items-center justify-center rounded-xl text-[#696458] hover:text-[#3d3929] hover:bg-[#f0eee5] transition-colors duration-150"
               >
                 <svg
                   className="w-4 h-4"
@@ -2084,24 +1818,9 @@ export default function Home() {
                 </svg>
               </button>
               <ShareButton getShareText={buildShareText} />
-              <button className="w-9 h-9 flex items-center justify-center rounded-xl text-[#a8a294] hover:text-[#3d3929] hover:bg-[#f0eee5] transition-colors duration-150">
-                <svg
-                  className="w-4 h-4"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={1.8}
-                    d="M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9"
-                  />
-                </svg>
-              </button>
               <button
                 onClick={newChat}
-                className="hidden md:flex items-center gap-1.5 ml-1 px-3 py-2 rounded-xl bg-[#cc785c] hover:bg-[#b86a4f] text-white text-[12.5px] font-medium transition-colors duration-150"
+                className="flex items-center gap-1.5 ml-1 px-3 py-2 rounded-xl bg-[#9e4a31] hover:bg-[#873b24] text-white text-[12.5px] font-medium transition-colors duration-150"
               >
                 <svg
                   className="w-3.5 h-3.5"
@@ -2121,6 +1840,17 @@ export default function Home() {
             </div>
           </header>
 
+          {notice && (
+            <div
+              role="alert"
+              className="flex justify-between bg-amber-50 text-stone-900 px-4 py-2 text-sm"
+            >
+              {notice}
+              <button aria-label="Dismiss" onClick={() => setNotice("")}>
+                ×
+              </button>
+            </div>
+          )}
           <div className="flex-1 flex min-h-0">
             {/* Messages column */}
             <div className="flex-1 flex flex-col min-w-0">
@@ -2129,11 +1859,21 @@ export default function Home() {
                   <EmptyState onSuggestion={(s) => sendMessage(s)} />
                 ) : (
                   <div className="max-w-[680px] mx-auto px-4 py-6 space-y-5">
+                    {older && (
+                      <button onClick={() => loadSession(sessionId, older)}>
+                        Load earlier messages
+                      </button>
+                    )}
                     {messages.map((msg) => (
                       <div key={msg.id} className="msg-animate">
                         <ChatMessage
                           msg={msg}
-                          isLastAi={msg.id === lastAiId}
+                          isLastAi={
+                            !loading &&
+                            !isStreaming &&
+                            msg.id === lastAiId &&
+                            msg === messages.at(-1)
+                          }
                           onRegenerate={regenerateLast}
                         />
                       </div>
@@ -2154,7 +1894,9 @@ export default function Home() {
                           key={idx}
                           file={f}
                           onRemove={() => {
-                            setFiles((prev) => prev.filter((_, i) => i !== idx));
+                            setFiles((prev) =>
+                              prev.filter((_, i) => i !== idx),
+                            );
                             if (fileInputRef.current && files.length === 1) {
                               fileInputRef.current.value = "";
                             }
@@ -2165,8 +1907,8 @@ export default function Home() {
                   )}
 
                   <div
-                    className={`flex items-center gap-1.5 bg-[#f5f4ee] border rounded-2xl px-2.5 py-2
-                      transition-colors duration-150
+                    className={`flex flex-col gap-2.5 bg-white border rounded-2xl px-3 py-3 shadow-[0_2px_10px_rgba(47,41,27,0.05)]
+                      transition-all duration-150
                       ${
                         recording
                           ? "border-[#e0a99c]"
@@ -2179,19 +1921,20 @@ export default function Home() {
                       ref={fileInputRef}
                       type="file"
                       multiple
-                      accept="application/pdf,image/*"
+                      accept=".pdf,.txt,.docx"
                       className="hidden"
                       onChange={(e) => {
                         if (e.target.files) {
                           const newFiles = Array.from(e.target.files);
-                          setFiles((prev) => [...prev, ...newFiles]);
+                          addFiles(newFiles);
+                          e.target.value = "";
                         }
                       }}
                     />
                     <button
                       onClick={() => fileInputRef.current?.click()}
                       title="Attach file"
-                      className="flex-shrink-0 p-1.5 rounded-lg text-[#a8a294] hover:text-[#3d3929] hover:bg-[#e8e4d9]/60 transition-colors"
+                      className="flex-shrink-0 p-2 rounded-xl text-[#696458] hover:text-[#3d3929] hover:bg-[#f2f0e9] transition-colors"
                     >
                       <svg
                         className="w-4 h-4"
@@ -2208,6 +1951,7 @@ export default function Home() {
                       </svg>
                     </button>
 
+                    <div className="flex items-start gap-2 min-w-0 w-full">
                     <div className="flex-1 min-w-0">
                       {recording ? (
                         <div className="flex items-center h-9">
@@ -2218,20 +1962,27 @@ export default function Home() {
                         </div>
                       ) : voiceConnecting ? (
                         <div className="flex items-center h-9">
-                          <span className="text-[12px] text-[#a8a294] ml-1">
+                          <span className="text-[12px] text-[#696458] ml-1">
                             Connecting…
                           </span>
                         </div>
                       ) : (
-                        <input
+                        <textarea
+                          rows={2}
+                          maxLength={12000}
+                          aria-label="Message"
                           ref={inputRef}
-                          className="chat-input-field w-full bg-transparent outline-none text-[13.5px] text-[#3d3929]
-                            placeholder:text-[#a8a294] py-1.5 leading-relaxed"
+                          className="chat-input-field w-full min-h-12 max-h-40 resize-y bg-transparent outline-none text-[14px] text-[#302e27]
+                            placeholder:text-[#898579] py-2 leading-relaxed"
                           value={input}
                           onChange={(e) => setInput(e.target.value)}
-                          placeholder="Start typing"
+                          placeholder="Message Aroma…"
                           onKeyDown={(e) => {
-                            if (e.key === "Enter" && !e.shiftKey) {
+                            if (
+                              e.key === "Enter" &&
+                              !e.shiftKey &&
+                              !e.nativeEvent.isComposing
+                            ) {
                               e.preventDefault();
                               sendMessage();
                             }
@@ -2240,13 +1991,47 @@ export default function Home() {
                         />
                       )}
                     </div>
+                    </div>
 
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#eeece5] pt-2.5">
+                    <span className="hidden sm:inline text-[11px] text-[#969285]">Enter to send · Shift + Enter for a new line</span>
+                    <div className="flex items-center gap-2">
+                    <div aria-label="Voice reply mode" className="flex items-center rounded-xl bg-[#f4f3ef] p-1 gap-0.5">
+                      {(["chat", "voice"] as const).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          aria-pressed={voiceMode === mode}
+                          onClick={() => {
+                            setVoiceMode(mode);
+                            voiceModeRef.current = mode;
+                            if (voiceWsRef.current?.readyState === WebSocket.OPEN) {
+                              voiceWsRef.current.send(JSON.stringify({ type: "set_response_mode", mode }));
+                            }
+                            if (mode === "chat") voicePlayerRef.current?.reset();
+                          }}
+                          className={`rounded-lg px-3 py-2 text-xs font-medium transition-all ${voiceMode === mode ? "bg-white text-[#343229] shadow-sm ring-1 ring-black/[0.04]" : "text-[#777264] hover:text-[#3d3929]"}`}
+                        >
+                          {mode === "chat" ? "Text reply" : "Voice reply"}
+                        </button>
+                      ))}
+                    </div>
                     <button
-                      onClick={recording ? stopVoiceSession : startVoiceSession}
-                      disabled={voiceConnecting}
-                      title={recording ? "Stop voice session" : "Voice input"}
-                      className={`flex-shrink-0 p-1.5 rounded-lg transition-colors duration-150
-                        ${recording ? "text-[#c2554a] bg-[#fbeae8]" : "text-[#a8a294] hover:text-[#3d3929] hover:bg-[#e8e4d9]/60"}
+                      onClick={() => {
+                        if (recording) pauseVoiceCapture();
+                        else if (voiceWsRef.current?.readyState === WebSocket.OPEN) voiceCaptureRef.current?.();
+                        else void startVoiceSession();
+                      }}
+                      disabled={
+                        voiceConnecting ||
+                        loading ||
+                        isStreaming ||
+                        files.length > 0
+                      }
+                      title={recording ? "Pause microphone and send question" : voiceWsRef.current ? "Resume microphone" : "Start voice conversation"}
+                      aria-label={recording ? "Pause voice input" : voiceWsRef.current ? "Resume voice input" : "Start voice input"}
+                      className={`flex-shrink-0 flex items-center gap-2 px-3.5 py-2.5 rounded-xl font-semibold text-xs transition-all shadow-sm
+                        ${recording ? "text-white bg-[#bd5648] hover:bg-[#a9473b]" : "text-white bg-[#4d725e] hover:bg-[#3d604e]"}
                         ${voiceConnecting ? "opacity-60 cursor-wait" : ""}`}
                     >
                       <svg
@@ -2259,42 +2044,33 @@ export default function Home() {
                           strokeLinecap="round"
                           strokeLinejoin="round"
                           strokeWidth={2}
-                          d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z"
+                          d={recording ? "M10 9v6m4-6v6M12 3a9 9 0 100 18 9 9 0 000-18z" : "M12 3a3 3 0 00-3 3v5a3 3 0 006 0V6a3 3 0 00-3-3zm-7 8a7 7 0 0014 0m-7 7v3m-4 0h8"}
                         />
                       </svg>
+                      <span>{recording ? "Pause" : voiceWsRef.current ? "Resume" : "Talk"}</span>
                     </button>
 
-                    <button
-                      onClick={() => sendMessage()}
-                      disabled={loading || (!input.trim() && files.length === 0)}
-                      className={`flex-shrink-0 p-2 rounded-xl transition-colors duration-150
-                        ${
-                          (!input.trim() && files.length === 0) || loading
-                            ? "bg-[#e8e4d9] text-[#c9c4b5] cursor-not-allowed"
-                            : "bg-[#cc785c] hover:bg-[#b86a4f] text-white"
-                        }`}
-                    >
-                      {loading ? (
-                        <svg
-                          className="w-4 h-4 animate-spin"
-                          fill="none"
-                          viewBox="0 0 24 24"
-                        >
-                          <circle
-                            className="opacity-25"
-                            cx="12"
-                            cy="12"
-                            r="10"
-                            stroke="currentColor"
-                            strokeWidth="4"
-                          />
-                          <path
-                            className="opacity-75"
-                            fill="currentColor"
-                            d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-                          />
-                        </svg>
-                      ) : (
+                    {isStreaming || loading ? (
+                      <button
+                        type="button"
+                        onClick={stopGeneration}
+                        title="Stop response and ask new question"
+                        className="flex-shrink-0 p-2 rounded-xl transition-all duration-150 bg-[#3d3929] hover:bg-[#201d14] text-white shadow-sm flex items-center justify-center group"
+                      >
+                        <div className="w-3.5 h-3.5 bg-white rounded-sm group-hover:scale-90 transition-transform" />
+                      </button>
+                    ) : (
+                      <button
+                        aria-label="Send message"
+                        onClick={() => sendMessage()}
+                        disabled={!input.trim() && files.length === 0}
+                        className={`flex-shrink-0 p-2 rounded-xl transition-colors duration-150
+                          ${
+                            !input.trim() && files.length === 0
+                              ? "bg-[#e8e4d9] text-[#696458] cursor-not-allowed"
+                              : "bg-[#9e4a31] hover:bg-[#873b24] text-white"
+                          }`}
+                      >
                         <svg
                           className="w-4 h-4"
                           fill="none"
@@ -2305,14 +2081,16 @@ export default function Home() {
                             strokeLinecap="round"
                             strokeLinejoin="round"
                             strokeWidth={2}
-                            d="M5 10l7-7m0 0l7 7m-7-7v18"
+                            d="M5 12h14M12 5l7 7-7 7"
                           />
                         </svg>
-                      )}
-                    </button>
+                      </button>
+                    )}
+                    </div>
+                    </div>
                   </div>
 
-                  <p className="text-center text-[10px] text-[#a8a294] mt-2">
+                  <p className="text-center text-[10px] text-[#696458] mt-2">
                     Aroma AI can make mistakes. Verify important information.
                   </p>
                 </div>
@@ -2325,8 +2103,8 @@ export default function Home() {
                 <h3 className="text-[13px] font-semibold text-[#262420]">
                   History
                 </h3>
-                <span className="text-[11px] text-[#a8a294]">
-                  {filteredSessions.length}/50
+                <span className="text-[11px] text-[#696458]">
+                  {filteredSessions.length}
                 </span>
               </div>
               <div className="flex-1 overflow-y-auto px-3 space-y-1">
@@ -2339,7 +2117,7 @@ export default function Home() {
                   />
                 ))}
                 {filteredSessions.length === 0 && (
-                  <div className="text-center py-10 text-[#a8a294] text-[12px]">
+                  <div className="text-center py-10 text-[#696458] text-[12px]">
                     {searchQuery
                       ? "No matching conversations"
                       : "No conversations yet"}
@@ -2348,8 +2126,8 @@ export default function Home() {
               </div>
               <div className="p-3 border-t border-[#e3dfd1]">
                 <button
-                  onClick={newChat}
-                  className="w-full flex items-center justify-center gap-1.5 text-[12.5px] font-medium text-[#8a8579] hover:text-[#3d3929] px-3 py-2 rounded-xl hover:bg-[#f0eee5] transition-colors"
+                  onClick={clearHistory}
+                  className="w-full flex items-center justify-center gap-1.5 text-[12.5px] font-medium text-[#676152] hover:text-[#3d3929] px-3 py-2 rounded-xl hover:bg-[#f0eee5] transition-colors"
                 >
                   <svg
                     className="w-3.5 h-3.5"

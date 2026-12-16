@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 # ===========================
 # Configuration (from env)
 # ===========================
-RABBITMQ_URL = os.getenv("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/")
+RABBITMQ_URL = os.environ["RABBITMQ_URL"]
 RAG_EXCHANGE = os.getenv("RAG_RABBITMQ_EXCHANGE", "pdf_exchange")
 RAG_QUEUE = os.getenv("RAG_RABBITMQ_QUEUE", "pdf_processing")
 RAG_ROUTING_KEY = os.getenv("RAG_RABBITMQ_ROUTING_KEY", "pdf.process")
@@ -43,7 +43,7 @@ async def _get_channel() -> aio_pika.abc.AbstractChannel:
     global _connection, _channel
 
     if _connection is None or _connection.is_closed:
-        logger.info("Connecting to RabbitMQ: %s", RABBITMQ_URL)
+        logger.info("Connecting to RabbitMQ")
         _connection = await aio_pika.connect_robust(RABBITMQ_URL)
         _channel = None  # force new channel on new connection
 
@@ -103,7 +103,7 @@ async def publish_pdf_job(
     )
 
     await exchange.publish(message, routing_key=RAG_ROUTING_KEY)
-    logger.info("Published PDF job: file_id=%s, filename=%s", file_id, filename)
+    logger.info("Published ingestion job")
 
 
 async def close() -> None:

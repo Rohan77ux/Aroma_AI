@@ -1,22 +1,6 @@
-"""
-RAG PDF Worker — consumes PDF processing jobs from RabbitMQ.
-
-Run as a standalone process:
-    python -m workers.rag_pdf_worker
-
-Each job:
-  1. Receives metadata from the pdf_processing queue
-  2. Updates document status → PROCESSING
-  3. Calls the existing RAG pipeline (rag_services.process_document)
-  4. On success → status COMPLETED, ACK the message
-  5. On failure → status FAILED, NACK (no requeue to avoid infinite loops)
-
-Uses prefetch_count=1 so each worker processes one PDF at a time.
-Multiple workers can be started for horizontal scaling.
-"""
+"""Acknowledge durable ingestion jobs after persisting their terminal state."""
 
 import asyncio
-import functools
 import json
 import logging
 import os
@@ -32,14 +16,13 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
 from db import SessionLocal
-from crud.document import update_document_status
 from models.document import DocumentStatus
-from rag_services import process_document, check_duplicate
+
 
 # ===========================
 # Configuration
 # ===========================
-RABBITMQ_URL = os.getenv("RABBITMQ_URL", "amqp://guest:guest@localhost:5672/")
+RABBITMQ_URL = os.environ["RABBITMQ_URL"]
 RAG_EXCHANGE = os.getenv("RAG_RABBITMQ_EXCHANGE", "pdf_exchange")
 RAG_QUEUE = os.getenv("RAG_RABBITMQ_QUEUE", "pdf_processing")
 RAG_ROUTING_KEY = os.getenv("RAG_RABBITMQ_ROUTING_KEY", "pdf.process")
@@ -58,131 +41,120 @@ logger = logging.getLogger("rag_pdf_worker")
 # ===========================
 # Message handler
 # ===========================
-async def process_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
-    """
-    Process a single PDF job from RabbitMQ.
+async def run_index(file_id, key):
+    from minio_client import download_file
 
-    IMPORTANT: The message is only ACKed after successful processing.
-    On failure, the message is NACKed (without requeue).
-    """
-    body = json.loads(message.body.decode())
-
-    file_id = body["file_id"]
-    object_key = body.get("object_key")       # New MinIO-based messages
-    file_path = body.get("file_path")          # Legacy local-path messages
-    filename = body["filename"]
-    session_id = body["session_id"]
-
-    logger.info(
-        "Received job: file_id=%s, filename=%s, session_id=%s, object_key=%s",
-        file_id,
-        filename,
-        session_id,
-        object_key or "(legacy: %s)" % file_path,
-    )
-
-    db = SessionLocal()
-    local_tmp_path = None  # Track temp file for cleanup
+    path = await asyncio.to_thread(download_file, key)
     try:
-        # ── Mark as PROCESSING ──
-        update_document_status(db, file_id, DocumentStatus.PROCESSING)
-        logger.info("Status → PROCESSING: %s", file_id)
-
-        # ── Get the file (MinIO or legacy local path) ──
-        if object_key:
-            # Download from MinIO to a temp file
-            from minio_client import download_file
-            local_tmp_path = await asyncio.to_thread(download_file, object_key)
-            file_path_to_process = local_tmp_path
-        elif file_path:
-            # Legacy fallback: file is on local disk
-            if not os.path.isabs(file_path):
-                file_path = os.path.join(PROJECT_ROOT, file_path)
-            if not os.path.exists(file_path):
-                raise FileNotFoundError(f"PDF file not found: {file_path}")
-            file_path_to_process = file_path
-        else:
-            raise ValueError("Message has neither object_key nor file_path")
-
-        # ── Run the existing RAG pipeline in a separate thread ──
-        from rag_services import calculate_file_hash
-        from qdrant_client import QdrantClient as _QdrantClient
-
-        file_hash = await asyncio.to_thread(calculate_file_hash, file_path_to_process)
-
-        # ── Check for duplicates in Qdrant (guard against re-queued messages) ──
-        _qdrant = _QdrantClient(url=QDRANT_URL)
-        existing_file_id = await asyncio.to_thread(check_duplicate, _qdrant, file_hash, session_id)
-        if existing_file_id:
-            logger.info(
-                "⏭️  Duplicate detected (already in Qdrant): file_id=%s, existing=%s",
-                file_id,
-                existing_file_id,
-            )
-            update_document_status(
-                db, file_id, DocumentStatus.COMPLETED,
-                chunk_count=0,
-            )
-            await message.ack()
-            return
-
-        chunk_count = await asyncio.to_thread(
-            functools.partial(
-                process_document,
-                file_path=file_path_to_process,
-                file_id=file_id,
-                session_id=session_id,
-                file_hash=file_hash,
-                qdrant_url=QDRANT_URL,
-            )
-        )
-
-        # ── Mark as COMPLETED ──
-        update_document_status(
-            db, file_id, DocumentStatus.COMPLETED, chunk_count=chunk_count
-        )
-        logger.info(
-            "✅ COMPLETED: file_id=%s, filename=%s, chunks=%d",
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "workers.index_document",
             file_id,
-            filename,
-            chunk_count,
+            path,
+            cwd=PROJECT_ROOT,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
         )
-
-        # ── ACK only after success ──
-        await message.ack()
-
-    except Exception as e:
-        logger.error("❌ FAILED: file_id=%s, error=%s", file_id, str(e), exc_info=True)
-
-        # ── Mark as FAILED ──
         try:
-            update_document_status(
-                db, file_id, DocumentStatus.FAILED, error_message=str(e)
-            )
-        except Exception as db_err:
-            logger.error("Failed to update DB status: %s", db_err)
-
-        # ── NACK without requeue to avoid infinite retry loops ──
-        await message.nack(requeue=False)
-
+            output, _ = await asyncio.wait_for(proc.communicate(), 180)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        if proc.returncode:
+            raise ValueError("Indexing failed")
+        return int(output.strip().splitlines()[-1])
     finally:
-        db.close()
-        # Clean up temp file downloaded from MinIO
-        if local_tmp_path and os.path.exists(local_tmp_path):
+        os.unlink(path)
+
+
+async def process_message(message):
+    from models.document import Document
+
+    try:
+        file_id = json.loads(message.body)["file_id"]
+        if not isinstance(file_id, str):
+            raise ValueError()
+    except (ValueError, KeyError, TypeError):
+        await message.reject(requeue=False)
+        return
+
+    try:
+        with SessionLocal() as db:
+            doc = db.query(Document).filter_by(id=file_id).with_for_update().first()
+            if not doc or doc.status in (
+                DocumentStatus.COMPLETED,
+                DocumentStatus.FAILED,
+            ):
+                await message.ack()
+                return
+            if doc.status == DocumentStatus.PROCESSING and not message.redelivered:
+                await message.ack()
+                return
+            key = doc.file_path
+            doc.status = DocumentStatus.PROCESSING
+            db.commit()
+        for attempt in range(3):
             try:
-                os.unlink(local_tmp_path)
-                logger.debug("Cleaned up temp file: %s", local_tmp_path)
-            except OSError:
-                pass
+                count = await run_index(file_id, key)
+                if count < 1:
+                    raise ValueError()
+                values = dict(
+                    status=DocumentStatus.COMPLETED,
+                    chunk_count=count,
+                    error_message=None,
+                )
+                break
+            except Exception:
+                if attempt == 2:
+                    values = dict(
+                        status=DocumentStatus.FAILED,
+                        error_message="Could not index this file. Check its contents and retry.",
+                    )
+                else:
+                    await asyncio.sleep(2**attempt)
+        with SessionLocal() as db:
+            db.query(Document).filter_by(
+                id=file_id, status=DocumentStatus.PROCESSING
+            ).update(values)
+            db.commit()
+        await message.ack()
+    except Exception:
+        logger.warning("Ingestion storage unavailable")
+        await asyncio.sleep(3)
+        if not message.processed:
+            await message.nack(requeue=True)
 
 
 # ===========================
 # Main consumer loop
 # ===========================
+async def recover_uploads():
+    """Republish upload intents left behind by a crash between SQL commit and publish."""
+    from datetime import datetime, timedelta, timezone
+    from ingestion import dispatch
+    from models.document import Document
+
+    while True:
+        try:
+            cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=2)
+            with SessionLocal() as db:
+                ids = [row[0] for row in db.query(Document.id).filter(
+                    Document.status == DocumentStatus.UPLOADED,
+                    Document.created_at < cutoff, Document.file_path.like("docs/%")
+                ).limit(50)]
+            for file_id in ids:
+                await dispatch(file_id)
+        except Exception:
+            logger.warning("Deferred recovery of pending uploads")
+        await asyncio.sleep(60)
+
+
 async def main() -> None:
     """Connect to RabbitMQ and start consuming PDF jobs."""
     logger.info("Starting RAG PDF Worker...")
-    logger.info("RabbitMQ URL: %s", RABBITMQ_URL)
+
     logger.info("Queue: %s", RAG_QUEUE)
 
     connection = await aio_pika.connect_robust(RABBITMQ_URL)
@@ -191,7 +163,7 @@ async def main() -> None:
         channel = await connection.channel()
 
         # Process multiple jobs concurrently per worker (I/O bound)
-        await channel.set_qos(prefetch_count=10)
+        await channel.set_qos(prefetch_count=2)
 
         # Declare exchange and queue (idempotent — same as producer)
         exchange = await channel.declare_exchange(
@@ -219,7 +191,12 @@ async def main() -> None:
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, _shutdown)
 
-        await stop_event.wait()
+        recovery = asyncio.create_task(recover_uploads())
+        try:
+            await stop_event.wait()
+        finally:
+            recovery.cancel()
+            await asyncio.gather(recovery, return_exceptions=True)
 
     logger.info("Worker stopped.")
 

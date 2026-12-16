@@ -1,6 +1,6 @@
 # 🧠 Aroma AI
 
-**Aroma AI** is an intelligent, multi-agent AI assistant designed to solve the limitations of standard chatbots. It seamlessly combines **Conversational Chat**, **RAG (Retrieval-Augmented Generation)** on user-uploaded documents, **Real-Time Voice Interaction**, **Web Searching & Scraping**, and **Dynamic Tool Calling via the Model Context Protocol (MCP)**. 
+**Aroma AI** is an intelligent, multi-agent AI assistant designed to solve the limitations of standard chatbots. It seamlessly combines **Conversational Chat**, **RAG (Retrieval-Augmented Generation)** on user-uploaded documents, **Real-Time Voice Interaction**, **Web Searching & Scraping**, and **Dynamic Tool Calling via the Model Context Protocol (MCP)**.
 
 Built with a fast, modern stack, Aroma AI provides a unified platform where you can interact via text or voice, ask questions about your private files, and extend the AI's capabilities on the fly.
 
@@ -11,8 +11,8 @@ Built with a fast, modern stack, Aroma AI provides a unified platform where you 
 - 💬 **Conversational Chat with Token Streaming** — Fast, GPT-powered Q&A with token-by-token streaming responses for a highly responsive UI.
 - 📄 **PDF-to-Answers (RAG)** — Upload PDF, TXT, or DOCX documents. Uses PyMuPDF for layout-aware extraction, MMR retrieval, and OpenAI embeddings to ground answers in your private data.
 - 🎤 **Real-Time Voice Interaction** — Speak directly to the assistant. Audio is downsampled in the browser, streamed via WebSocket to the backend, transcribed using Deepgram (Nova-2), and processed through the agent pipeline.
-- 🌐 **Web Search & Scraping** — Real-time information access using Tavily for search and a two-tier strategy (BeautifulSoup + Playwright fallback) to scrape content, including JS-rendered sites.
-- 🛠️ **MCP (Model Context Protocol) Integration** — Register custom tools or APIs as MCP servers (HTTP, SSE, or STDIO). Aroma dynamically loads these as LangChain tools during conversations.
+- 🌐 **Web search and extraction** — Tavily processes public links supplied by the user and handles web queries.
+- 🛠️ **MCP integrations** — Add user-owned public HTTPS MCP servers, inspect discovered tools, and enable selected servers for chat. Optional bearer tokens are encrypted at rest.
 - 🧠 **Cross-Session User Memory** — The AI extracts important facts about you (e.g., preferences, current projects) and remembers them across different sessions using Redis.
 - ⚡ **Async Document Processing** — Document ingestion happens asynchronously via a RabbitMQ job queue, ensuring the app stays responsive even when processing large PDFs.
 
@@ -28,7 +28,7 @@ Built with a fast, modern stack, Aroma AI provides a unified platform where you 
 | **LLM & Embeddings** | OpenAI | `gpt-4.1-mini` for chat and routing; `text-embedding-3-small` for RAG |
 | **Vector Database** | Qdrant | Fast similarity search with MMR and payload filtering |
 | **Relational Database** | PostgreSQL 17 | Core storage (users, sessions, messages, MCP configs) |
-| **Cache & Memory** | Redis | Fast context retrieval and permanent cross-session memory |
+| **Cache & Memory** | Redis | Fast context retrieval and memory with a rolling 30-day expiry |
 | **Message Queue** | RabbitMQ | Async background processing for document ingestion |
 | **Object Storage** | MinIO | S3-compatible storage for uploaded user documents |
 | **Voice STT** | Deepgram | Real-time speech-to-text via WebSocket |
@@ -134,58 +134,56 @@ When a user sends a message, it enters the **LangGraph** pipeline:
 3. Upon detecting a complete utterance, the text is routed through the standard LangGraph pipeline, and the response is streamed back.
 
 ### 4. MCP (Model Context Protocol) Flow
-1. Users register external servers/APIs in the MCP settings UI.
-2. During a chat, the backend queries the database for enabled MCP servers and connects to them (via HTTP, SSE, or STDIO).
-3. The discovered tools are dynamically injected into a ReAct agent, allowing the LLM to call your custom tools organically to solve queries.
+1. Each signed-in user may register a public HTTPS Streamable HTTP MCP endpoint and optionally supply a bearer token. Local, private and non-HTTPS destinations are rejected.
+2. Test a server to discover its tools, then explicitly enable it for chat. Tool names are namespaced by server. The service receives relevant chat context when a tool runs. Legacy process launch and user-defined headers are disabled.
+3. Gmail uses Google OAuth with the read-only Gmail scope. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `GOOGLE_OAUTH_REDIRECT_URI`. Register the redirect URL in the Google Cloud OAuth client and enable the Gmail API. Aroma stores the per-user refresh token encrypted using `JWT_SECRET`. Gmail search and read tools appear in chat only for connected accounts. Sending or modifying mail is not enabled.
+3. LangGraph can invoke approved tools asynchronously. Tool-enabled replies arrive as a complete message. Ordinary chat streams newline-delimited JSON events.
 
 ---
 
 ## 🚀 Getting Started
 
 ### Prerequisites
-- Node.js 18+
-- Python 3.10+
-- Docker & Docker Compose (for infrastructure)
-- API Keys: OpenAI, Deepgram, Tavily
+Use Python 3.12, Node 22.23, Docker Compose, and keys for OpenAI, Tavily and Deepgram. Start in the repository root. For a fresh installation copy `.env.example` to `.env` only if it does not exist. Set all secrets locally. Use independent random values, for example from `openssl rand -hex 32`. Keep the passwords in service URLs consistent with Compose. Never commit the filled file.
 
-### 1. Start Infrastructure (Docker)
-Ensure you have Docker installed, then spin up PostgreSQL, Redis, Qdrant, RabbitMQ, and MinIO:
+### 1. Infrastructure and upgrades
+Back up existing data before a rollout. The updated Compose configuration binds ports to loopback, enables Redis persistence and requires Redis and Qdrant credentials. Recreate those services with matching settings. Review existing broker and database accounts separately because initialization variables do not rotate existing accounts. Production needs TLS, private networking, HTTPS origins, `AROMA_ENV=production`, `COOKIE_SECURE=true` and `MINIO_SECURE=true`. Set the frontend build variable `NEXT_PUBLIC_API_URL` to the API origin.
+
 ```bash
-cd docker
-docker compose up -d
+docker compose --env-file .env -f docker/docker-compose.yml up -d
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
 
-### 2. Backend Setup
+### 2. Database and services
+Use Alembic for schema management. If the database came from create_tables.py, first reconcile it with the migration history in staging. The upgrade disables existing integrations for review. Resolve any duplicate pending session and digest pairs before upgrading. Stop writers while applying the upgrade.
+
 ```bash
-# Set up Python environment
-python -m venv venv
-source venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Configure environment variables
-cp .env.example .env
-# Edit .env with your real API keys
-
-# Initialize the database tables
 alembic upgrade head
-# Or alternatively run: python create_tables.py
-
-# Start the FastAPI server
+python -m workers.backfill_owners
+# After checking the preview against a backup, update matching legacy vectors
+python -m workers.backfill_owners --apply
 uvicorn main:app --reload
-
-# Start the background PDF worker (in a new terminal)
+# In a separate activated terminal
 python -m workers.rag_pdf_worker
 ```
+
+Old sessions require a fresh sign-in. Old vectors without a matching SQL owner, file ID, session ID and digest remain inaccessible. Investigate or reindex them before relying on document answers.
 
 ### 3. Frontend Setup
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
-Open `http://localhost:3000` in your browser.
+Open `http://localhost:3000` in your browser. Webpack is used for development and production. The Geist fonts ship locally.
+
+### Checks and guides
+
+Run `python -B -m unittest discover -s tests` from the root. In frontend run `npm run lint` and `npm run build`. The optional browser test requires Playwright and its Chromium browser. Run `python tests/browser_check.py` from the root after building. These tests use isolated data. Repeat the provider checks in staging.
+
+See [repair notes](docs/repairs.md) and [the technical guide](docs/guide.md). Rebuild both PDFs with `python docs/render.py` after editing their Markdown sources.
 
 ---
 

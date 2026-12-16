@@ -28,3 +28,9 @@ class Document(Base):
     chunk_count = Column(Integer, nullable=True)         # stored after processing
     created_at = Column(TIMESTAMP, server_default=func.now())
     updated_at = Column(TIMESTAMP, server_default=func.now(), onupdate=func.now())
+
+
+from sqlalchemy import Index
+_pending = Document.status.in_(["UPLOADED", "QUEUED", "PROCESSING"])
+Index("uq_upload_pending", Document.session_id, Document.file_hash, unique=True,
+      sqlite_where=_pending, postgresql_where=_pending)

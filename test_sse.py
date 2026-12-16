@@ -1,7 +1,7 @@
 import asyncio
 from langchain_mcp_adapters.client import MultiServerMCPClient
 
-async def test():
+async def check_connectivity():
     config = {
         "transport": "sse",
         "url": "https://expense-tracker-mcp-z53n.onrender.com/sse",
@@ -13,4 +13,5 @@ async def test():
     except Exception as e:
         print("Error during get_tools:", type(e), e)
 
-asyncio.run(test())
+if __name__ == "__main__":
+    asyncio.run(check_connectivity())

@@ -18,7 +18,8 @@ if config.config_file_name is not None:
 # for 'autogenerate' support
 # from myapp import mymodel
 # target_metadata = mymodel.Base.metadata
-from db import Base
+from db import Base, DATABASE_URL
+config.set_main_option("sqlalchemy.url", DATABASE_URL.replace("%", "%%"))
 from models import session, message, document
 from mcp_client.models import MCPServer  # noqa: F401 — registers table with Base
 

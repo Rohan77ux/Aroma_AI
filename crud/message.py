@@ -30,12 +30,9 @@ def create_message(db: Session, session_id, user_id, role, content):
     return msg
 
 
-def get_messages(db: Session, session_id, limit=50):
-    return db.query(Message)\
-        .filter(Message.session_id == session_id)\
-        .order_by(Message.created_at)\
-        .limit(limit)\
-        .all()
-        
-        
-        
+def get_messages(db, session_id, limit=50, before=None):
+    query = db.query(Message).filter_by(session_id=session_id)
+    if before is not None:
+        query = query.filter(Message.id < before)
+    rows = query.order_by(Message.id.desc()).limit(limit).all()
+    return list(reversed(rows))

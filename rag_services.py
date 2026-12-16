@@ -15,14 +15,15 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-import fitz  # PyMuPDF
+import pymupdf as fitz
 from langchain_core.documents import Document
 from langchain_openai import OpenAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.document_loaders import TextLoader, Docx2txtLoader
+import uuid
+import docx2txt
+from pathlib import Path
+from storage import vector_client
 from langchain_qdrant import QdrantVectorStore
-from qdrant_client import QdrantClient
-from qdrant_client.models import Filter, FieldCondition, MatchValue
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +79,11 @@ def _reconstruct_line(spans: list[tuple[float, float, str]]) -> str:
     prev_x1 = spans[0][1]
     for x0, x1, text in spans[1:]:
         gap = x0 - prev_x1
-        if gap > GAP_THRESHOLD_PT and not out.endswith(" ") and not text.startswith(" "):
+        if (
+            gap > GAP_THRESHOLD_PT
+            and not out.endswith(" ")
+            and not text.startswith(" ")
+        ):
             out += " "
         out += text
         prev_x1 = x1
@@ -96,8 +101,14 @@ def extract_pdf_text_layout_aware(file_path: str) -> list[Document]:
     docs = []
     pdf = fitz.open(file_path)
 
+    if len(pdf) > 300 or pdf.needs_pass:
+        pdf.close()
+        raise ValueError("Unsupported PDF")
+    size = 0
     for page_num, page in enumerate(pdf):
-        raw = page.get_text("dict")
+        raw = page.get_text(
+            "dict", flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
+        )
         lines_text = []
 
         for block in raw.get("blocks", []):
@@ -114,6 +125,10 @@ def extract_pdf_text_layout_aware(file_path: str) -> list[Document]:
                     lines_text.append(_reconstruct_line(spans))
 
         page_text = "\n".join(lines_text)
+        size += len(page_text)
+        if size > 1_000_000:
+            pdf.close()
+            raise ValueError("Too much text")
         docs.append(
             Document(
                 page_content=page_text,
@@ -130,9 +145,11 @@ def load_document(file_location: str, ext: str):
     if ext == ".pdf":
         return extract_pdf_text_layout_aware(file_location)
     elif ext == ".txt":
-        return TextLoader(file_location).load()
+        return [
+            Document(page_content=Path(file_location).read_text(encoding="utf-8-sig"))
+        ]
     elif ext == ".docx":
-        return Docx2txtLoader(file_location).load()
+        return [Document(page_content=docx2txt.process(file_location))]
     else:
         return None
 
@@ -140,43 +157,13 @@ def load_document(file_location: str, ext: str):
 # ===========================
 # Duplicate check
 # ===========================
-def check_duplicate(qdrant_client: QdrantClient, file_hash: str, session_id: str) -> str | None:
-    """
-    Check whether a file with this hash already exists in this session in Qdrant.
-    Returns the existing file_id if found, None otherwise.
-    """
-    existing, _ = qdrant_client.scroll(
-        collection_name=QDRANT_COLLECTION,
-        scroll_filter=Filter(
-            must=[
-                FieldCondition(
-                    key="metadata.file_hash",
-                    match=MatchValue(value=file_hash),
-                ),
-                FieldCondition(
-                    key="metadata.session_id",
-                    match=MatchValue(value=session_id),
-                )
-            ]
-        ),
-        limit=1,
-        with_payload=True,
-    )
-
-    if existing:
-        return existing[0].payload["metadata"]["file_id"]
-    return None
-
-
-# ===========================
-# Full processing pipeline
-# ===========================
 def process_document(
     file_path: str,
     file_id: str,
     session_id: str,
     file_hash: str,
-    qdrant_url: str = "http://localhost:6333",
+    user_id: str,
+    filename: str,
 ) -> int:
     """
     Run the full RAG ingestion pipeline for a single document:
@@ -201,6 +188,9 @@ def process_document(
     if not docs:
         raise ValueError(f"No content extracted from: {file_path}")
 
+    if sum(len(doc.page_content) for doc in docs) > 1_000_000:
+        raise ValueError("Too much text")
+
     # 2. Chunk
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=CHUNK_SIZE,
@@ -210,7 +200,10 @@ def process_document(
     logger.info("Split into %d chunks", len(chunks))
 
     # 3. Attach metadata
+    if not chunks or len(chunks) > 1500:
+        raise ValueError("No usable text or document too large")
     for chunk in chunks:
+        chunk.metadata.update(user_id=user_id, source=filename)
         chunk.metadata["file_id"] = file_id
         chunk.metadata["session_id"] = session_id
         chunk.metadata["file_hash"] = file_hash
@@ -218,14 +211,21 @@ def process_document(
     # 4 & 5. Embed and store in Qdrant
     embeddings = OpenAIEmbeddings(model=EMBEDDING_MODEL)
 
-    client = QdrantClient(url=qdrant_url)
+    client = vector_client()
     vectorstore = QdrantVectorStore(
         client=client,
         collection_name=QDRANT_COLLECTION,
         embedding=embeddings,
     )
 
-    vectorstore.add_documents(chunks)
+    ids = [
+        str(uuid.uuid5(uuid.NAMESPACE_URL, f"aroma:{file_id}:{i}"))
+        for i in range(len(chunks))
+    ]
+    try:
+        vectorstore.add_documents(chunks, ids=ids)
+    finally:
+        client.close()
     logger.info("Stored %d chunks in Qdrant for file_id=%s", len(chunks), file_id)
 
     return len(chunks)

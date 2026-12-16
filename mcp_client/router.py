@@ -1,16 +1,9 @@
-"""
-FastAPI router for MCP server management.
+"""Account-scoped integration management."""
 
-Provides REST endpoints for registering, listing, updating, deleting,
-enabling/disabling, and testing MCP servers. All endpoints are scoped
-to a user_id (currently following the existing "demo_user" pattern).
-"""
-
-from __future__ import annotations
-
+from security import get_current_user_id, limit
 import logging
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from db import SessionLocal
@@ -21,7 +14,6 @@ from mcp_client.schemas import (
     MCPServerResponse,
     MCPServerTestResponse,
     MCPServerUpdate,
-    MCPToolInfo,
 )
 
 logger = logging.getLogger("mcp.router")
@@ -44,6 +36,7 @@ def get_db():
 # CRUD Endpoints
 # ===========================
 
+
 @mcp_router.post(
     "/servers",
     response_model=MCPServerResponse,
@@ -52,14 +45,14 @@ def get_db():
 )
 async def create_server(
     data: MCPServerCreate,
-    user_id: str = Query(default="demo_user"),
+    user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
     """Register a new MCP server configuration for the user."""
     server = crud.create_server(db, user_id, data)
-    # Invalidate cache so new server is picked up on next tool load
-    await mcp_manager.invalidate_cache(user_id)
-    logger.info("Created MCP server '%s' (id=%s) for user %s", server.name, server.id, user_id)
+    logger.info(
+        "Created MCP server '%s' (id=%s) for user %s", server.name, server.id, user_id
+    )
     return server
 
 
@@ -69,7 +62,7 @@ async def create_server(
     summary="List all MCP servers",
 )
 def list_servers(
-    user_id: str = Query(default="demo_user"),
+    user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
     """List all MCP servers registered by the user."""
@@ -83,7 +76,7 @@ def list_servers(
 )
 def get_server(
     server_id: str,
-    user_id: str = Query(default="demo_user"),
+    user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
     """Get details of a specific MCP server."""
@@ -98,12 +91,11 @@ def get_server(
 async def update_server(
     server_id: str,
     data: MCPServerUpdate,
-    user_id: str = Query(default="demo_user"),
+    user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
     """Update an existing MCP server configuration."""
     server = crud.update_server(db, server_id, user_id, data)
-    await mcp_manager.invalidate_cache(user_id)
     logger.info("Updated MCP server '%s' (id=%s)", server.name, server.id)
     return server
 
@@ -115,12 +107,11 @@ async def update_server(
 )
 async def delete_server(
     server_id: str,
-    user_id: str = Query(default="demo_user"),
+    user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
     """Permanently delete an MCP server configuration."""
     crud.delete_server(db, server_id, user_id)
-    await mcp_manager.invalidate_cache(user_id)
     logger.info("Deleted MCP server %s for user %s", server_id, user_id)
 
 
@@ -131,12 +122,11 @@ async def delete_server(
 )
 async def enable_server(
     server_id: str,
-    user_id: str = Query(default="demo_user"),
+    user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
     """Enable a previously disabled MCP server."""
     server = crud.set_server_enabled(db, server_id, user_id, enabled=True)
-    await mcp_manager.invalidate_cache(user_id)
     logger.info("Enabled MCP server '%s' (id=%s)", server.name, server.id)
     return server
 
@@ -148,12 +138,11 @@ async def enable_server(
 )
 async def disable_server(
     server_id: str,
-    user_id: str = Query(default="demo_user"),
+    user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
     """Disable an MCP server without deleting it. Disabled servers won't contribute tools."""
     server = crud.set_server_enabled(db, server_id, user_id, enabled=False)
-    await mcp_manager.invalidate_cache(user_id)
     logger.info("Disabled MCP server '%s' (id=%s)", server.name, server.id)
     return server
 
@@ -165,7 +154,7 @@ async def disable_server(
 )
 async def test_server(
     server_id: str,
-    user_id: str = Query(default="demo_user"),
+    user_id: str = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
     """
@@ -174,22 +163,5 @@ async def test_server(
     """
     server = crud.get_server(db, server_id, user_id)
 
-    try:
-        config = server.to_client_config()
-    except ValueError as e:
-        return MCPServerTestResponse(
-            reachable=False,
-            server_name=server.name,
-            error=str(e),
-        )
-
-    reachable, tools_info, error = await mcp_manager.test_server(
-        server.name, config
-    )
-
-    return MCPServerTestResponse(
-        reachable=reachable,
-        server_name=server.name,
-        tools=[MCPToolInfo(**t) for t in tools_info],
-        error=error,
-    )
+    limit("mcp-test", user_id, 10)
+    return await mcp_manager.test_server(server)

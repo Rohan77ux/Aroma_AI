@@ -22,18 +22,20 @@ logger = logging.getLogger(__name__)
 # Configuration
 # ===========================
 MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "localhost:9000")
-MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "minioadmin")
-MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "minioadmin")
+MINIO_ACCESS_KEY = os.environ["MINIO_ACCESS_KEY"]
+MINIO_SECRET_KEY = os.environ["MINIO_SECRET_KEY"]
 MINIO_BUCKET = os.getenv("MINIO_BUCKET", "aroma-docs")
 
 # ===========================
 # Client singleton
 # ===========================
+if os.getenv("AROMA_ENV") == "production" and os.getenv("MINIO_SECURE") != "true":
+    raise RuntimeError("Production storage requires MINIO_SECURE=true")
 minio_client = Minio(
     MINIO_ENDPOINT,
     access_key=MINIO_ACCESS_KEY,
     secret_key=MINIO_SECRET_KEY,
-    secure=False,  # local dev — no TLS
+    secure=os.getenv("MINIO_SECURE", "false").lower() == "true",
 )
 
 
